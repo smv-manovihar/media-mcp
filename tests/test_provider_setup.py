@@ -133,6 +133,11 @@ class ProviderSetupTest(unittest.TestCase):
         for saved, expected in ((None, default), ("many", default), (5, least)):
             self.assertEqual(settings.Config.from_dict({"llm": {"context_length": saved}}).llm_context_length, expected)
 
+    def test_the_context_limit_can_be_set(self):
+        self.assertEqual(settings.Config.from_dict({"llm": {}}).llm_context_limit, 128_000)
+        config = settings.Config(llm_provider="gemini", llm_context_limit=200_000)
+        self.assertEqual(settings.Config.from_dict(config.to_dict()).llm_context_limit, 200_000)
+
 
 if __name__ == "__main__":
     unittest.main()

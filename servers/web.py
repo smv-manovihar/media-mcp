@@ -188,13 +188,8 @@ def search_web(query: str, max_results: int = 10) -> Tuple[List[Dict[str, str]],
     return _search_wikipedia(query, max_results), "wikipedia"
 
 
-@mcp.tool(annotations=READ_ONLY)
-def extract_relevant_content(
-    url: str,
-    query: Annotated[str, Field(description="What to look for on the page")],
-    max_chars: Annotated[int, Field(description="Most characters to return")] = MAX_EXTRACT_CHARS,
-) -> Dict[str, Any]:
-    """Get only the sentences of a web page that match a query. Use web_fetch to read the page itself."""
+def _matching_sentences(url: str, query: str, max_chars: int = MAX_EXTRACT_CHARS) -> Dict[str, Any]:
+    """The sentences of a web page that share words with a query, for web_search."""
     print(f"-> Extracting content from '{url}'")
     try:
         _enforce_request_delay(url)
@@ -281,8 +276,7 @@ def web_fetch(
     refresh: Annotated[bool, Field(description="Download again instead of using the saved copy")] = False,
 ) -> Dict[str, Any]:
     """
-    Read a web page without menus, scripts and other clutter. Use extract_relevant_content
-    for a quick answer from it.
+    Read a web page without menus, scripts and other clutter.
     The whole page is saved to 'file' until 'expires', and only one part is returned.
     To read more, call this again with the same url and format, and 'start' set to
     'next_start' (null at the end) or to the start of one of the 'sections'.
@@ -333,9 +327,7 @@ def web_search(
         # Read the pages at the same time, so a slow one doesn't hold up the rest.
         with ThreadPoolExecutor(max_workers=len(results)) as pool:
             pages = list(pool.map(
-                lambda r: {"content": r["text"]} if r.get("text") else extract_relevant_content(
-                    url=r["href"], query=query, max_chars=MAX_EXTRACT_CHARS
-                ),
+                lambda r: {"content": r["text"]} if r.get("text") else _matching_sentences(r["href"], query),
                 results,
             ))
 

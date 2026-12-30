@@ -25,9 +25,9 @@ _TOOLS = {
     "export_images_metadata_csv": ("Export photo details", "table_view"),
     "get_media_info": ("Get media details", "perm_media"),
     "inspect_image": ("Look at photo", "visibility"),
-    "extract_relevant_content": ("Read web page", "language"),
     "web_fetch": ("Read web page", "language"),
     "web_search": ("Search the web", "travel_explore"),
+    "search_chat": ("Look back in this chat", "forum"),
 }
 
 # State -> its icon, and the color and word next to the tool's name.

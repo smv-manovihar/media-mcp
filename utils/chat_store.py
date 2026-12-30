@@ -1,7 +1,7 @@
 import uuid
 import json
 from datetime import datetime, timedelta, timezone
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from utils import database
 
 
@@ -393,6 +393,21 @@ def mark_failed(message_id: str, steps: Optional[str] = None) -> None:
 def delete_message(message_id: str) -> None:
     with database.db.cursor() as cur:
         cur.execute("DELETE FROM chat_messages WHERE id = ?", (message_id,))
+
+
+def get_summary(session_id: str) -> Tuple[str, Optional[str]]:
+    """The summary of a chat's older messages, and the id of the last one it covers."""
+    with database.db.cursor() as cur:
+        cur.execute("SELECT summary, summary_until FROM chat_sessions WHERE id = ?", (session_id,))
+        summary, until = cur.fetchone() or (None, None)
+    return summary or "", until
+
+
+def set_summary(session_id: str, summary: str, until: str) -> None:
+    with database.db.cursor() as cur:
+        cur.execute(
+            "UPDATE chat_sessions SET summary = ?, summary_until = ? WHERE id = ?", (summary, until, session_id)
+        )
 
 
 def attached_paths() -> List[str]:

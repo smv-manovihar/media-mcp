@@ -21,7 +21,16 @@ from client.agent import get_hub
 from client.chat_names import name_new_chat
 from client.capabilities import describe_for_model, describe_for_user, list_capabilities
 from client.direct_images import ChatContext
-from client.image_input import accepts_images, attached_images, image_block, newest_images
+from client.chat_search import search_chat
+from client.image_input import (
+    IMAGE_TOKENS,
+    accepts_images,
+    attached_images,
+    image_block,
+    most_opened,
+    newest_images,
+)
+from client.memory import context_limit, count_tokens, fit, is_too_long, learn_limit
 from client.resume import Steps, load_steps, save_steps
 from components.file_access import (
     allowed_in_chat,
@@ -44,7 +53,6 @@ PREVIEW_SIDE = 1460  # Pixels. Streamlit would shrink anything wider again on ev
 # A video that can't be streamed is loaded completely, again on every click.
 MAX_LOADED_VIDEO = 50 * 1024 * 1024
 MAX_STEPS = 60  # A question to the model and running the tools it wants are a step each.
-RECENT_MESSAGES = 10  # At least this many are sent to the model, see _recent_messages.
 SEARCH_ALL_SECONDS = 8  # For all the files attached to one message together.
 
 
@@ -273,6 +281,9 @@ def _render_message_info_button(message: Dict[str, Any]):
         if cached_tokens:
             parts.append(f"{_fmt(cached_tokens)} cached")
         parts.append(f"{_fmt(total_tokens)} total")
+        context, limit = _to_int(usage.get("context_tokens")), _to_int(usage.get("context_limit"))
+        if context and limit:
+            parts.append(f"context {f'{context / limit:.0%}' if context * 100 >= limit else 'under 1%'} full")
         line = f"{model_part} · {' · '.join(parts)}" if model_part else f"{' · '.join(parts)}"
     elif model_part:
         line = f"{model_part} · _no usage reported_"
@@ -679,7 +690,10 @@ def display_chat_history() -> Any:
     """
     msgs = st.session_state.messages
     retry_spot = None
+    chat_id = st.session_state.get("active_session_id")
+    summary, summary_until = chat_store.get_summary(chat_id) if chat_id else ("", None)
     for idx, message in enumerate(msgs):
+        summed_up = bool(summary) and message.get("id") == summary_until
         unanswered = idx == len(msgs) - 1 and (message.get("failed") or message["role"] == "user")
         with st.chat_message(message["role"]):
             if message["role"] == "assistant":
@@ -708,6 +722,8 @@ def display_chat_history() -> Any:
                     if unanswered:
                         retry_spot = st.empty()
                     _render_message_info_button(message)
+                    if summed_up:
+                        _show_summary(summary, idx + 1)
             else:
                 st.markdown(message["content"])
 
@@ -716,7 +732,22 @@ def display_chat_history() -> Any:
                     _display_user_files(message["file_path"], f"hist{idx}")
                 if unanswered:
                     retry_spot = st.empty()
+                if summed_up:
+                    _show_summary(summary, idx + 1)
     return retry_spot
+
+
+def _show_summary(summary: str, count: int) -> None:
+    """
+    What the model gets in place of the messages up to here, see client/memory.py. It's
+    part of the last of them, because only messages go in the chat (see app.py).
+    """
+    with st.expander(f"Summarised for the AI: the {count} messages up to here", icon=":material/compress:"):
+        st.caption(
+            "This chat reached the context limit, so the AI gets this summary in place of these messages. "
+            "It can still search them for details. The limit is in the AI settings."
+        )
+        st.markdown(summary)
 
 
 def _display_user_files(file_path: Any, key: str):
@@ -887,10 +918,13 @@ def _answer(agent: Any, ask: List[Path], answer: str, resume: Optional[Dict[str,
         return
     with allow_reading(allowed):
         _process_agent_response(agent, resume)
+    summed_up = st.session_state.pop("summed_up", False)
     if st.session_state.messages[-1].get("failed"):
         st.rerun()  # Shows the Retry button.
     if name_new_chat(st.session_state.active_session_id):
         st.rerun()  # The chat list then waits for the name.
+    if summed_up:
+        st.rerun()  # Shows the summary, and where it was made.
 
 
 def _show_retry(spot: Any, chat_id: Optional[str]):
@@ -989,7 +1023,7 @@ def _save_and_show_message(prompt: str, saved_paths: List[str]):
         st.session_state.active_session_id = active_session_id
         sync_session_url(active_session_id)
 
-    chat_store.add_message(
+    user_msg["id"] = chat_store.add_message(
         session_id=active_session_id,
         role="user",
         content=prompt,
@@ -1139,8 +1173,24 @@ def _process_agent_response(agent: Any, resume: Optional[Dict[str, Any]] = None)
                 pass
             return False
 
-        async def stream_agent_response(state_dict):
-            recent_msgs = _recent_messages(st.session_state.messages)
+        def _note_summing_up():
+            _set_status("Summing up the older messages...")
+            st.session_state.summed_up = True  # Draws the chat again afterwards, to show where.
+
+        async def stream_agent_response(state_dict, going_on=False):
+            tools = [*get_hub().tools(), search_chat]
+            pictures = len(newest_images(st.session_state.messages))
+            if pictures and not accepts_images(config):
+                pictures = 0
+            memory = await fit(
+                st.session_state.get("active_session_id"),
+                st.session_state.messages,
+                count_tokens([SystemMessage(system_prompt)], tools=tools) + pictures * IMAGE_TOKENS,
+                config,
+                summing_up=_note_summing_up,
+            )
+            recent_msgs = memory.messages
+            limit = context_limit(config)
             _debug_log(f"recent_msgs count: {len(recent_msgs)}")
 
             # A photo allowed for one earlier message isn't read again.
@@ -1148,7 +1198,13 @@ def _process_agent_response(agent: Any, resume: Optional[Dict[str, Any]] = None)
             if images and not accepts_images(config):
                 images = set()
             images = {p for p in images if image_block(p)}  # Leave out unreadable ones.
-            context = ChatContext.create(recent_msgs[-1].get("content"), images)
+            context = ChatContext.create(
+                recent_msgs[-1].get("content"),
+                images,
+                chat_id=st.session_state.get("active_session_id") or "",
+                limit=limit,
+                photos=most_opened(config, len(images), limit),
+            )
 
             message_tuples = []
             for msg in recent_msgs:
@@ -1159,13 +1215,17 @@ def _process_agent_response(agent: Any, resume: Optional[Dict[str, Any]] = None)
                     content = _format_message_for_agent(msg, images)
                 else:
                     content = msg.get("content") or ""
+                if content and memory.note and not message_tuples:
+                    content = _with_note(memory.note, content)
                 if content:
                     message_tuples.append((role, content))
 
             formatted_messages = prompt_template.format_messages(messages=message_tuples)
             _debug_log(f"formatted_messages count: {len(formatted_messages)}")
             earlier = []
-            if resume:
+            if going_on:
+                earlier = state_dict["steps"].finished()
+            elif resume:
                 model = (config.llm_provider or "", config.llm_model or "")
                 earlier = load_steps(resume.get("steps"), (resume.get("provider"), resume.get("model")) == model)
             steps = state_dict["steps"] = Steps(len(formatted_messages), earlier)
@@ -1307,6 +1367,9 @@ def _process_agent_response(agent: Any, resume: Optional[Dict[str, Any]] = None)
                             tu["output_tokens"] += usage.get("output_tokens", 0)
                             tu["cached_tokens"] += usage.get("cached_tokens", 0)
                             tu["total_tokens"] += usage.get("total_tokens", 0)
+                            # How full the model was, which adding up the requests doesn't say.
+                            tu["context_tokens"] = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+                            tu["context_limit"] = limit
                             _debug_log(f"  token_usage accumulated: {tu}")
                     except Exception:
                         pass
@@ -1387,6 +1450,18 @@ def _process_agent_response(agent: Any, resume: Optional[Dict[str, Any]] = None)
                 f"tool_calls count={len(state_dict['tool_calls_data'])}"
             )
 
+        async def answer(state_dict):
+            try:
+                await stream_agent_response(state_dict)
+            except Exception as error:
+                if not is_too_long(error):
+                    raise
+                # It can read less than expected. Go on with less, after the steps that are done.
+                learn_limit(config, error)
+                state_dict["turn_text"] = ""
+                state_dict["turn_has_tools"] = False
+                await stream_agent_response(state_dict, going_on="steps" in state_dict)
+
         _stream_exception = None
         if resume:
             _render_live_thought_process()
@@ -1394,7 +1469,7 @@ def _process_agent_response(agent: Any, resume: Optional[Dict[str, Any]] = None)
             # Use a fresh loop per request — never reuse the shared init_agent loop.
             # Reusing it crashes with "This event loop is already running" when a
             # second message arrives while the previous stream is still active.
-            _run_coro_in_fresh_loop(stream_agent_response(state))
+            _run_coro_in_fresh_loop(answer(state))
         except BaseException as e:
             err_name = type(e).__name__
             is_control_signal = any(k in err_name for k in ("Stop", "Rerun", "KeyboardInterrupt", "ScriptControl"))
@@ -1524,13 +1599,11 @@ def _process_agent_response(agent: Any, resume: Optional[Dict[str, Any]] = None)
                 raise _stream_exception
 
 
-def _recent_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """
-    The end of the chat, to keep requests small. Older messages are left out several
-    at a time: if the start moved with every message, no provider could reuse it.
-    """
-    several = 6  # An even number, so that it starts with a question.
-    return messages[max(0, len(messages) - RECENT_MESSAGES) // several * several :]
+def _with_note(note: str, content: Any) -> Any:
+    """The first message, after what the model should know about the ones before it."""
+    if isinstance(content, str):
+        return note + content
+    return [{"type": "text", "text": note}, *content]
 
 
 def _format_message_for_agent(msg: Dict[str, Any], images: set = frozenset()) -> Any:

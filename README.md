@@ -14,7 +14,8 @@ Your library is indexed right on your machine for fast, private search. The LLM 
   - The assistant names each chat, and you can rename it or ask for a new name
   - See the assistant's reasoning and which actions it took, step by step: what each tool was given, what it returned, and whether it failed
   - If an answer fails, **Retry** goes on from where it stopped, without repeating what is done. **Start over** answers from the beginning
-  - Token usage shown for transparency on every reply, including how much the provider could reuse from earlier messages
+  - Remembers the whole chat: all of it is sent to the model while it fits your limit. After that the older part is summed up, and the assistant can search the saved chat for details, including what tools returned. The chat shows where that happened and what the summary says
+  - Token usage shown for transparency on every reply, including how much the provider could reuse from earlier messages and how full the model's context is
   - Attach one or more files to a message: each one is a compact card. A click shows a photo or plays a video over the chat, and opens other files
   - Attached files are used where they already are on your computer, not copied. Only ones without an original, like pasted screenshots, are saved, until you delete the chat
   - Results show image grids with links to open or reveal files on your computer
@@ -25,7 +26,8 @@ Your library is indexed right on your machine for fast, private search. The LLM 
   - Find photos by describing them, e.g. *"sunset photos"*
   - Find visually similar photos from a reference image
   - Filter photos by camera, location, size, or GPS availability
-  - Inspect any photo for details: colors, camera info, location, and content tags, with optional AI description when Visual AI is enabled
+  - Inspect any photo for details: colors, camera info, location, and content tags
+  - With Visual AI on, the assistant can look at the photos it finds: itself if the chat model can see and has the same provider, or through a description by the vision model
 
 ### 📂 Natural-Language File Management
   - Browse, search, and get info about files and folders by asking in chat
@@ -53,17 +55,17 @@ Your library is indexed right on your machine for fast, private search. The LLM 
   - Supports OpenAI, Anthropic, Google, Groq, OpenRouter, local Ollama, or any compatible provider
   - A guide in the app helps you connect the first one, starting with the free options
   - Switch providers and models from the sidebar, with automatic model listing
-  - Set the context length for local Ollama models, to fit your computer's memory
+  - Set how much of a chat the model gets at most: 128,000 tokens by default, or 16,384 for local Ollama models, to fit your computer's memory
   - Optional separate vision model for richer photo descriptions, otherwise photo analysis stays fully local
 
 ### 🔒 Privacy-First, With One Trade-off
   - Indexing, photo analysis, file operations, and chat history all stay on your device
-  - Your chat text is sent to your chosen AI provider, along with any file content the assistant reads to answer you and any photo sent for a Visual AI description
+  - Your chat text is sent to your chosen AI provider, along with any file content the assistant reads to answer you and, with Visual AI on, any photo it looks at
   - If a photo has a GPS position, that position is sent to [OpenStreetMap](https://www.openstreetmap.org) to look up the city and country
   - For fully offline chat, use a local provider such as Ollama
   - For better privacy, use self hosted and local models so your content stays on your own machine
 
-> **Heads up:** chat text plus any file content the assistant reads and any photo sent for a Visual AI description are shared with your chosen LLM provider. For the best privacy, use self hosted or local models.
+> **Heads up:** chat text plus any file content the assistant reads and, with Visual AI on, any photo it looks at are shared with your chosen AI provider. For the best privacy, use self hosted or local models.
 
 -----
 
@@ -73,7 +75,7 @@ Your library is indexed right on your machine for fast, private search. The LLM 
   - Slow initial scan, large libraries take time to index on first run, use local disk space for the index, and run faster with a GPU. Photo search also downloads its model once, about 800 MB
   - Internet needed for cloud AI providers, web search, location name lookups, and the first downloads. After those, a local provider works offline
   - Text-based document reading, scanned files without selectable text, handwritten notes, and complex layouts may not read well
-  - Long chats are shortened, only the last 10 to 15 messages are sent to the AI, so it can forget what came before
+  - Chats longer than the model can read are summed up, and a summary can miss details. The assistant can look them up in the saved chat, but it has to think of doing so
   - Single local user, chat history and indexes live on your machine, with no accounts, password, or cloud sync. Everyone who can open the app sees the same chats
   - AI-dependent accuracy, search results and file actions follow the model's interpretation, so complex requests may need rephrasing or confirmation
 

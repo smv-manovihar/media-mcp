@@ -331,7 +331,7 @@ class UniversalParser:
             f"- Format: {fmt}\n"
             f"- Color Mode: {mode}\n"
             f"- Size: {file_path.stat().st_size:,} bytes\n"
-            f"Use 'get_media_info' for camera, date and location details."
+            f"Use 'inspect_image' to look at it, or 'get_media_info' for camera, date and location details."
         )
 
         return {

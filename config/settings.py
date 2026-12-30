@@ -392,6 +392,8 @@ def _resolve_saved(path: str, period: int) -> Path:
 # and tools fill already, and then it drops the start of the conversation silently.
 DEFAULT_CONTEXT_LENGTH = 16384
 MIN_CONTEXT_LENGTH = 2048
+# For the other providers. Many models can read more, but every message sends it all again.
+DEFAULT_CONTEXT_LIMIT = 128_000
 
 
 @dataclass
@@ -413,6 +415,7 @@ class Config:
     llm_api_key: str = ""
     llm_temperature: Optional[float] = None
     llm_context_length: int = DEFAULT_CONTEXT_LENGTH  # Only for Ollama.
+    llm_context_limit: int = DEFAULT_CONTEXT_LIMIT  # For the other providers.
     llm_keys: dict = field(default_factory=dict)
     llm_models: dict = field(default_factory=dict)
     llm_custom_instructions: str = ""
@@ -517,6 +520,7 @@ class Config:
                 "api_key": self.llm_api_key,
                 "temperature": self.llm_temperature,
                 "context_length": self.llm_context_length,
+                "context_limit": self.llm_context_limit,
                 "keys": self.llm_keys,
                 "models": getattr(self, "llm_models", {}),
                 "custom_instructions": self.llm_custom_instructions,
@@ -575,10 +579,11 @@ class Config:
         except (TypeError, ValueError):
             llm_temperature = None
 
-        try:
-            context_length = max(MIN_CONTEXT_LENGTH, int(llm_data["context_length"]))
-        except (KeyError, TypeError, ValueError):
-            context_length = DEFAULT_CONTEXT_LENGTH
+        def tokens(name: str, default: int) -> int:
+            try:
+                return max(MIN_CONTEXT_LENGTH, int(llm_data[name]))
+            except (KeyError, TypeError, ValueError):
+                return default
 
         return cls(
             user_allowed_paths=_parse_paths(user_data.get("allowed_paths", [])),
@@ -596,7 +601,8 @@ class Config:
             llm_base_url=llm_data.get("base_url", ""),
             llm_api_key=api_key,
             llm_temperature=llm_temperature,
-            llm_context_length=context_length,
+            llm_context_length=tokens("context_length", DEFAULT_CONTEXT_LENGTH),
+            llm_context_limit=tokens("context_limit", DEFAULT_CONTEXT_LIMIT),
             llm_keys=llm_keys,
             llm_models=llm_models,
             llm_custom_instructions=custom_instructions,

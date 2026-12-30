@@ -18,6 +18,8 @@ from config.settings import PROVIDER_DEFAULTS, resolve_api_key
 from helpers.helpers import IMAGE_EXTENSIONS
 
 MAX_IMAGES = 5  # Per request, newest first. Every image costs tokens each time.
+MAX_OPENED = 12  # Photos that the assistant opened itself, in one answer.
+IMAGE_TOKENS = 1500  # Roughly, for one image.
 MAX_SIDE = 1568  # Pixels. Models shrink larger images themselves.
 RETRY_AFTER = 60  # Seconds before asking again when the answer was unknown.
 _known = {}  # Model settings -> (answer, when it was found)
@@ -28,6 +30,20 @@ def accepts_images(config) -> bool:
     if config.llm_image_input != "auto":
         return config.llm_image_input == "always"
     return bool(detect_image_support(config))
+
+
+def most_opened(config, attached: int, limit: int) -> int:
+    """
+    How many photos the assistant may look at itself, next to the attached ones. None
+    unless Visual AI is on with the same provider: photos that the user didn't attach
+    only go where the user has agreed to send them.
+    """
+    if not config.vision_enabled or (config.vision_provider or config.llm_provider) != config.llm_provider:
+        return 0
+    if not accepts_images(config):
+        return 0
+    accepted = 5 if config.llm_provider == "groq" else MAX_IMAGES + MAX_OPENED  # Per request.
+    return max(0, min(MAX_OPENED, accepted - attached, limit // 4 // IMAGE_TOKENS))
 
 
 def detect_image_support(config) -> Optional[bool]:

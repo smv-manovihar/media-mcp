@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
+    HumanMessage,
     ToolMessage,
     message_chunk_to_message,
     messages_from_dict,
@@ -32,7 +33,9 @@ class Steps:
         name, data = event.get("event"), event.get("data") or {}
         if name == "on_chat_model_start":
             requests = (data.get("input") or {}).get("messages") or [[]]
-            self._done = list(requests[0][self._before :]) or self._done
+            # Photos that were opened are added to every request again, so they aren't steps.
+            steps = [m for m in requests[0][self._before :] if not isinstance(m, HumanMessage)]
+            self._done = steps or self._done
             self._asked, self._results, self._tools_started = None, {}, False
         elif name == "on_chat_model_end":
             answer = data.get("output")

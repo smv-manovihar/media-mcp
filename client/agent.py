@@ -3,7 +3,6 @@ import os
 from dotenv import load_dotenv
 
 from langchain.agents import create_agent
-from client.direct_images import ChatContext, DirectImages
 from client.mcp_hub import McpHub
 from config.settings import load_config, PROVIDER_DEFAULTS
 
@@ -157,14 +156,21 @@ def init_agent(cache_key=None):
     try:
         config = load_config()
         print(f"[init_agent] provider={config.llm_provider} model={config.llm_model}")
-        middleware = [DirectImages()]
+        from client.chat_search import search_chat  # These use this module themselves.
+        from client.direct_images import ChatContext, DirectImages, OpenedPhotos
+        from client.memory import FitToolResults
+
+        tools = get_hub().tools()
+        if search_chat.name not in [tool.name for tool in tools]:
+            tools = [*tools, search_chat]
+        middleware = [DirectImages(), FitToolResults(), OpenedPhotos()]
         if (config.llm_provider or "").lower() == "anthropic":
             # Claude only reuses what it has read before when asked.
             from langchain_anthropic.middleware import AnthropicPromptCachingMiddleware
             middleware.append(AnthropicPromptCachingMiddleware())
         return create_agent(
             model=get_llm_model(config),
-            tools=get_hub().tools(),
+            tools=tools,
             middleware=middleware,
             context_schema=ChatContext,
         )

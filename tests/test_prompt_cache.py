@@ -11,7 +11,6 @@ from streamlit.testing.v1 import AppTest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from client import agent
-from components.chat import RECENT_MESSAGES, _recent_messages
 
 
 def two_questions(sent):
@@ -50,19 +49,6 @@ class SameStartTest(unittest.TestCase):
         self.assertEqual(second[: len(first)], first)
         self.assertIn("Wednesday, December 30, 2026", first[0][1])
         self.assertIn("12:47", second[-1][1])
-
-    def test_a_long_chat_keeps_its_start_for_a_few_questions(self):
-        questions = range(1, 100, 2)  # The last message is always the new question.
-        starts = []
-        for count in questions:
-            recent = _recent_messages(list(range(count)))
-            self.assertEqual(recent[-1], count - 1)
-            self.assertEqual(recent[0] % 2, 0)  # A question, not an answer.
-            self.assertGreaterEqual(len(recent), min(count, RECENT_MESSAGES))
-            self.assertLess(len(recent), RECENT_MESSAGES + 6)
-            starts.append(recent[0])
-        moved = sum(a != b for a, b in zip(starts, starts[1:]))
-        self.assertLessEqual(moved, len(starts) / 3)
 
 
 class ClaudeTest(unittest.TestCase):

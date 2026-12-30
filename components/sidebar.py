@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from config.settings import (
     DEFAULT_CONTEXT_LENGTH,
+    DEFAULT_CONTEXT_LIMIT,
     MIN_CONTEXT_LENGTH,
     load_config,
     save_config,
@@ -19,6 +20,7 @@ from client import chat_names
 from client.agent import get_hub
 from config.provider_setup import GUIDES, suggest_model
 from client.image_input import detect_image_support
+from client.memory import model_limit
 from components.add_paths import ANY_FILE, add_paths
 from components.chat_list import chat_list
 from components.mcp_settings import render_mcp_settings
@@ -312,6 +314,30 @@ def _beside_refresh(key: str):
     with st.container(key=f"model_row_{key}", horizontal=True, vertical_alignment="bottom", gap="small"):
         yield
         st.button("🔄", key=key, help="Load the list of models again", on_click=_get_provider_models.clear)
+
+
+def _context_limit_input(config):
+    def save():
+        cfg = load_config()
+        cfg.llm_context_limit = int(st.session_state.sidebar_context_limit)
+        _persist_config(cfg)
+
+    chosen = st.number_input(
+        "Context limit (tokens)",
+        min_value=MIN_CONTEXT_LENGTH,
+        value=config.llm_context_limit,
+        step=8000,
+        key="sidebar_context_limit",
+        help="How much of a chat to send at most. When it gets close, the older messages are summed up. "
+        f"More remembers more word for word, but uses more tokens. The default is {DEFAULT_CONTEXT_LIMIT:,}.",
+        on_change=save,
+    )
+    most = model_limit(config) if config.llm_model else None
+    if most:
+        only = "only " if most < chosen else ""
+        st.caption(f"`{config.llm_model}` can {only}read {most:,}{', so that is used' if only else ''}.")
+    if chosen < 16_000:
+        st.warning("The instructions and tools alone take about 5,000 tokens, so little is left for the chat.")
 
 
 def _context_length_input(current: int):
@@ -633,6 +659,8 @@ def _render_ai_settings():
                     st.caption(f"Custom temperature: **{float(config.llm_temperature):.2f}**")
             if active_provider == "ollama":
                 _context_length_input(config.llm_context_length)
+            else:
+                _context_limit_input(config)
 
     # --- 3. Visual AI (for `inspect_image`) — sibling expander, not nested ---
     vision_enabled_current = bool(getattr(config, "vision_enabled", False))
@@ -663,7 +691,7 @@ def _render_ai_settings():
             }[detect_image_support(config)])
 
         st.markdown("---")
-        st.caption("Vision-capable model used by `inspect_image`, for photos the assistant finds on disk and for chat models that can't see images.")
+        st.caption("For photos the assistant finds itself. If your chat model sees images and has the same provider, it looks at them itself. Otherwise this model describes them.")
 
         def _on_vision_toggle():
             cfg = load_config()
@@ -701,7 +729,7 @@ def _render_ai_settings():
             "Enable Vision Model",
             value=vision_enabled_current,
             key="sidebar_vision_enabled_toggle",
-            help="When enabled, inspect_image will call a vision-capable model for a rich natural-language description of the image.",
+            help="When on, photos that the assistant wants to look at are sent to this provider.",
             on_change=_on_vision_toggle,
         )
 

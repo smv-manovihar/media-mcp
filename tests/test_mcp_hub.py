@@ -154,8 +154,8 @@ class BuiltinHubTest(unittest.TestCase):
             self.assertEqual(self.hub.status(server_id).error, "")
             self.assertTrue(self.hub.status(server_id).url.startswith("http://127.0.0.1:"))
         names = [t.name for t in self.hub.tools()]
-        self.assertEqual(len(names), 22)
-        self.assertEqual(len(set(names)), 22)
+        self.assertEqual(len(names), 21)
+        self.assertEqual(len(set(names)), 21)
 
         self.assertIn("blocked", call(self.hub, "web_fetch", url="http://127.0.0.1/").text)
         blocked = call(self.hub, "list_directory", path=str(Path.home().anchor))

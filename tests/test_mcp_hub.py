@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from client import mcp_hub
 from client.mcp_hub import McpHub
 from config.mcp_servers import ServerConfig
+from servers import access
 from servers.registry import BUILTIN_SERVERS
 
 DEMO = str(Path(__file__).parent / "fixtures" / "demo_server.py")
@@ -124,6 +125,15 @@ class HubTest(unittest.TestCase):
         self.hub.sync([demo()])
         self.assertIn("demo_crash", self.names())
 
+    def test_trying_out_a_server_leaves_nothing_behind(self):
+        status = self.hub.check(demo())
+        self.assertTrue(status.connected)
+        self.assertGreater(len(status.tools), 0)
+        self.assertEqual((self.hub.tools(), self.hub.status("demo"), self.hub.version), ([], None, 0))
+        failed = self.hub.check(ServerConfig(id="bad", command="no-such-program-here"))
+        self.assertFalse(failed.connected)
+        self.assertTrue(failed.error)
+
     def test_reconnect(self):
         self.hub.sync([demo()])
         pid = call(self.hub, "demo_process_id").text
@@ -147,15 +157,17 @@ class BuiltinHubTest(unittest.TestCase):
         self.assertEqual(len(names), 22)
         self.assertEqual(len(set(names)), 22)
 
-        self.assertIn("20", call(self.hub, "current_datetime").text)
+        self.assertIn("blocked", call(self.hub, "web_fetch", url="http://127.0.0.1/").text)
         blocked = call(self.hub, "list_directory", path=str(Path.home().anchor))
         self.assertIn("Access denied", blocked.text)
-        self.assertIn("items", call(self.hub, "list_directory", path="uploads").text)
+        with access.allow_reading([Path(__file__).parent]):
+            listed = call(self.hub, "list_directory", path=str(Path(__file__).parent))
+        self.assertIn("items", listed.text)
 
         self.hub.sync(everything[:2])
         self.assertNotIn("web_search", [t.name for t in self.hub.tools()])
         self.hub.sync(everything)
-        self.assertIn("20", call(self.hub, "current_datetime").text)
+        self.assertIn("blocked", call(self.hub, "web_fetch", url="http://127.0.0.1/").text)
 
     def test_a_cold_start_connects_every_server(self):
         # In a new process, because imports that already ran here can't clash.

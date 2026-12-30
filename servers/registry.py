@@ -41,7 +41,7 @@ BUILTIN_SERVERS = {
         BuiltinServer(
             id="images",
             title="🖼️ Images",
-            description="Search your photos by description, similarity or metadata, and inspect them.",
+            description="Search and inspect your photos, and get the details of photos and videos.",
             module="servers.images",
             port=8102,
         ),

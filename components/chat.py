@@ -7,16 +7,44 @@ import json
 import ast
 import re
 import inspect
+import time
+from contextlib import nullcontext
+import io
 import traceback
 from pathlib import Path
 from typing import Any, Tuple, List, Dict, Optional
 from PIL import Image, ImageOps
+from langchain_core.messages import SystemMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 import client.prompts as prompts
+from client.agent import get_hub
+from client.chat_names import name_new_chat
+from client.capabilities import describe_for_model, describe_for_user, list_capabilities
+from client.direct_images import ChatContext
 from client.image_input import accepts_images, attached_images, image_block, newest_images
+from components.file_access import (
+    allowed_in_chat,
+    ask_permission,
+    is_this_computer,
+    needing_permission,
+)
+from components.file_rows import CARD_WIDTH, render_file_row, total_size
+from components.tool_calls import finished_state, render_thought_process, tool_title
 from config.settings import load_config
+from helpers.helpers import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
+from servers.access import allow_reading, can_read, shown
 from utils import chat_store
-from utils.deduplication import save_uploaded_file_deduplicated
+from utils.attachments import find_original, is_copy, save_copy
+from utils.file_link_server import allow_attached, can_open, open_url, video_url
+from utils.mentions import find_paths
+from utils.session_url import read_session_param, sync_session_url
+
+PREVIEW_SIDE = 1460  # Pixels. Streamlit would shrink anything wider again on every draw.
+# A video that can't be streamed is loaded completely, again on every click.
+MAX_LOADED_VIDEO = 50 * 1024 * 1024
+MAX_STEPS = 60  # A question to the model and running the tools it wants are a step each.
+RECENT_MESSAGES = 10  # At least this many are sent to the model, see _recent_messages.
+SEARCH_ALL_SECONDS = 8  # For all the files attached to one message together.
 
 
 def _debug_log(msg: str):
@@ -51,7 +79,14 @@ def _format_llm_error(exc: BaseException) -> str:
     """Simple user-friendly message for LLM failures."""
     if _is_rate_limit_error(exc):
         return "Rate limit exceeded. Please wait a minute or try a different model."
-    return f"Model request failed ({type(exc).__name__}): {exc}"
+    if type(exc).__name__ == "GraphRecursionError":
+        return "I used a lot of tools without getting to an answer, so I stopped. Try again, or ask for a smaller step."
+    text = str(exc)
+    if re.search(r"\b(503|529)\b|UNAVAILABLE|overloaded", text):
+        return "The model is overloaded right now. This is usually over quickly, so try again in a moment."
+    if re.search(r"\b401\b|API[ _]key not valid|API_KEY_INVALID|invalid[ _x-]*api[ _-]key", text, re.IGNORECASE):
+        return "The provider didn't accept your API key. Check it in the sidebar under 🧠 AI → Provider & Credentials."
+    return f"Model request failed ({type(exc).__name__}): {text}"
 
 
 def _run_coro_in_fresh_loop(coro):
@@ -322,63 +357,26 @@ def _parse_tool_output(output: Any) -> Tuple[Any, bool]:
     return output, False
 
 
-def _render_tool_call_expander(tool_call: dict, expanded: bool = False):
+@st.cache_data(max_entries=300, show_spinner=False)
+def _image_preview(path: str, modified: float) -> bytes:
     """
-    Renders a single tool call with its input and output inside a single collapsible expander.
+    The image upright and at most PREVIEW_SIDE pixels, ready to send. Kept,
+    because the whole chat is drawn again on every click in the app.
     """
-    name = tool_call.get("name", "Tool")
-    args = tool_call.get("args", {})
-    output = tool_call.get("output")
-    is_error = tool_call.get("is_error", False)
-    status = tool_call.get("status", "success")
-
-    if status == "running":
-        icon = "⏳"
-        label = f"{icon} Tool: `{name}` (running...)"
-    elif is_error:
-        icon = "❌"
-        label = f"{icon} Tool: `{name}` (error)"
-    else:
-        icon = "🛠️"
-        label = f"{icon} Tool: `{name}`"
-
-    with st.expander(label, expanded=expanded):
-        with st.expander("📥 Arguments", expanded=True):
-            if args and isinstance(args, dict) and any(v is not None for v in args.values()):
-                st.json(args)
-            elif args:
-                st.code(str(args), language="json")
-            else:
-                st.caption("*(No arguments)*")
-
-        # Output is always collapsed — user must expand to inspect.
-        with st.expander("📤 Output", expanded=False):
-            if status == "running" and output is None:
-                st.caption("⏳ *Executing tool call...*")
-            elif is_error:
-                if isinstance(output, dict) and "error" in output:
-                    st.error(f"❌ **Error:** {output['error']}")
-                    extra_keys = {k: v for k, v in output.items() if k != "error"}
-                    if extra_keys:
-                        st.json(extra_keys)
-                elif isinstance(output, dict):
-                    st.error(f"❌ **Failed:**\n```json\n{json.dumps(output, indent=2)}\n```")
-                elif isinstance(output, str):
-                    st.error(f"❌ **Error:** {output}")
-                else:
-                    st.error(f"❌ **Error:** {str(output)}")
-            elif output is not None and output != "":
-                if isinstance(output, (dict, list)):
-                    st.json(output)
-                elif isinstance(output, str):
-                    st.markdown(output)
-                else:
-                    st.write(output)
-            else:
-                st.caption("*(No output returned)*")
+    with Image.open(path) as image:
+        image = ImageOps.exif_transpose(image)
+        transparent = image.has_transparency_data
+        image = image.convert("RGBA" if transparent else "RGB")
+        image.thumbnail((PREVIEW_SIDE, PREVIEW_SIDE))
+        buffer = io.BytesIO()
+        if transparent:
+            image.save(buffer, "PNG")
+        else:
+            image.save(buffer, "JPEG", quality=90)
+    return buffer.getvalue()
 
 
-def _display_image_with_exif_fix(image_path: str, width: Any = "stretch"):
+def _display_image_with_exif_fix(image_path: str, width: Any = "stretch", caption: bool = True):
     """
     Load and display image with correct orientation preserved.
     Gracefully catches errors if the image cannot be loaded.
@@ -390,14 +388,7 @@ def _display_image_with_exif_fix(image_path: str, width: Any = "stretch"):
             st.caption(f"📷 *Image unavailable: `{p.name}` (not found on disk)*")
             return
 
-        img = Image.open(p)
-        if img.mode == "P" and "transparency" in img.info:
-            img = img.convert("RGBA")
-        elif img.mode not in ("RGB", "RGBA"):
-            img = img.convert("RGB")
-
-        img = ImageOps.exif_transpose(img)
-        st.image(img, width=width, caption=p.name)
+        st.image(_image_preview(str(p), p.stat().st_mtime), width=width, caption=p.name if caption else None)
     except Exception as e:
         st.caption(f"⚠️ *Unable to preview `{Path(image_path).name}`: {str(e)}*")
 
@@ -412,40 +403,24 @@ def _render_image_grid(image_paths: List[str], num_cols: int = 3, thumb_width: A
                     _display_image_with_exif_fix(image_paths[i + j], width=thumb_width)
 
 
-def _render_video_player(video_path: str, constrain_width: bool = False):
-    """Render video player with playback controls and graceful fallback.
-
-    `constrain_width` renders inside a narrower column so the player does
-    not dominate the chat width. `st.video` itself has no width param, so
-    the column is what limits its size.
-    """
+def _render_video_player(video_path: str, caption: bool = True):
+    """Play a video in the page."""
     try:
         p = Path(video_path)
         if not p.exists():
             st.caption(f"🎬 *Video unavailable: `{p.name}` (not found on disk)*")
             return
-        if constrain_width:
-            col_vid, _spacer = st.columns([3, 2])
-            with col_vid:
-                st.video(str(p))
-                st.caption(f"🎬 {p.name}")
-        else:
-            st.video(str(p))
+        source = video_url(p) if is_this_computer() else None
+        if source is None:
+            if p.stat().st_size > MAX_LOADED_VIDEO:
+                st.caption(f"🎬 `{p}`")
+                return
+            source = str(p)
+        st.video(source)
+        if caption:
             st.caption(f"🎬 {p.name}")
     except Exception as e:
         st.caption(f"⚠️ *Unable to play `{Path(video_path).name}`: {str(e)}*")
-
-
-def _ensure_file_link_css():
-    """Style inline file anchors link-like but differentiable."""
-    if st.session_state.get("_file_link_css_done"):
-        return
-    st.session_state["_file_link_css_done"] = True
-    st.markdown(
-        "<style>a.mediamcp-file-link{color:#4da3ff!important;text-decoration:underline!important;"
-        "text-underline-offset:3px;}a.mediamcp-file-link:hover{color:#82c0ff!important;}</style>",
-        unsafe_allow_html=True,
-    )
 
 
 _LINK_ATTR_RE = re.compile(
@@ -456,6 +431,11 @@ _LINK_INNER_RE = re.compile(
     r"<(open|reveal)\s*>([^<]+)</(?:open|reveal)\s*>",
     re.IGNORECASE,
 )
+# A tag that the model put in backticks, which would show it as code.
+_QUOTED_TAG_RE = re.compile(
+    r"(`{1,3})\s*(<(?:open|reveal|render|img|video)\b[^`]*>)\s*\1", re.IGNORECASE
+)
+_CODE_RE = re.compile(r"(```.*?```|`[^`\n]+`)", re.DOTALL)
 
 
 def _linkify_content(content: str) -> str:
@@ -466,51 +446,46 @@ def _linkify_content(content: str) -> str:
     pointing at the local link server, which opens the file and answers
     204 — the page never refreshes.
     """
-    from urllib.parse import quote
-
-    try:
-        from utils.file_link_server import ensure_server
-        port, token = ensure_server()
-    except Exception:
-        return content or ""
-
     def _md_link(action: str, raw: str) -> str:
         target = _resolve_link_target(raw)
         name = html.escape(Path(target).name or target)
-        icon = "📁" if Path(target).is_dir() else "📄"
+        if not can_open(Path(target)):
+            return f"**{name}**"  # A link would do nothing.
+        if Path(target).is_dir():
+            label = f"📂 Open folder {name}"
+        elif action == "reveal":
+            label = f"📂 Show {name} in folder"
+        else:
+            label = f"📄 Open {name}"
         title = html.escape(target, quote=True)
-        href = (
-            f"http://127.0.0.1:{port}/open?action={action}"
-            f"&path={quote(target, safe='')}&t={quote(token, safe='')}"
-        )
-        return f'<a target="_self" class="mediamcp-file-link" title="{title}" href="{href}">{icon} {name} ↗</a>'
+        href = html.escape(open_url(Path(target), action), quote=True)
+        return f'<a target="_self" class="mediamcp-file-link" title="{title}" href="{href}">{label}</a>'
 
     def _sub(m: re.Match) -> str:
         return _md_link(m.group(1).lower(), m.group(2).strip().strip('"\''))
 
-    content = _LINK_ATTR_RE.sub(_sub, content or "")
-    return _LINK_INNER_RE.sub(_sub, content)
+    parts = _CODE_RE.split(_QUOTED_TAG_RE.sub(r"\2", content or ""))
+    for i in range(0, len(parts), 2):  # The others are code.
+        parts[i] = _LINK_INNER_RE.sub(_sub, _LINK_ATTR_RE.sub(_sub, parts[i]))
+    return "".join(parts)
 
 
-def sync_chat_session_url():
-    """Adopt `?s=` chat session from the URL; keep URL reflecting active chat.
-
-    Called once per script run from app.py before rendering history.
-    Refresh-safe and shareable; never reruns by itself.
+def choose_chat():
     """
-    from utils.session_url import sync_session_url, read_session_param
-    sid = read_session_param()
-    if sid:
-        try:
-            if sid != st.session_state.get("active_session_id") and chat_store.get_session(sid):
-                st.session_state.active_session_id = sid
-                st.session_state.messages = chat_store.get_session_messages(sid)
-        except Exception:
-            pass
-    try:
-        sync_session_url(st.session_state.get("active_session_id"))
-    except Exception:
-        pass
+    Open the chat in the page's address (`?s=`), or else the one that was open,
+    or else a new one. Comes before anything is drawn. A new chat has no
+    messages yet, but is kept all the same, so that reloading stays in it.
+    """
+    state = st.session_state
+    was_open = state.get("active_session_id")
+    chat_id = next(
+        (c for c in (read_session_param(), was_open) if c and chat_store.get_session(c)), None
+    ) or chat_store.create_session()
+    if chat_id != was_open or "messages" not in state:
+        state.active_session_id = chat_id
+        state.messages = chat_store.get_session_messages(chat_id)
+    chat_store.prune_empty_sessions(exclude_id=chat_id)
+    sync_session_url(chat_id)
 
 
 def _resolve_link_target(raw: str) -> str:
@@ -522,6 +497,28 @@ def _resolve_link_target(raw: str) -> str:
         return str(p.resolve())
     except Exception:
         return str(raw).strip()
+
+
+_PREVIEW_TAG_RE = re.compile(
+    r"<(render|img|video)\s+(?:path|src)=[\"']([^\"']+)[\"'][^>]*>(?:\s*</\1\s*>)?"
+    r"|<render\s*>([^<]+)</render\s*>",
+    re.IGNORECASE,
+)
+
+
+def _without_repeats(content: str) -> str:
+    """Turn a second preview of the same photo or video in one answer into a link that opens it."""
+    seen = set()
+
+    def link(match: re.Match) -> str:
+        path = (match.group(2) or match.group(3)).strip().strip("\"'")
+        key = os.path.normcase(_resolve_link_target(path))
+        if key in seen:
+            return f'<open path="{path}">'
+        seen.add(key)
+        return match.group(0)
+
+    return _PREVIEW_TAG_RE.sub(link, content)
 
 
 def _render_content_inline(content: str, key_prefix: str = "") -> str:
@@ -549,8 +546,7 @@ def _render_content_inline(content: str, key_prefix: str = "") -> str:
 
     # Link tags become inline anchors first, so they flow inside
     # dot points; media tags are then rendered at their positions below.
-    _ensure_file_link_css()
-    content = _linkify_content(content or "")
+    content = _linkify_content(_without_repeats(content or ""))
 
     # Collect all media tag positions sorted by occurrence
     media_matches: List[Tuple[str, int, int, str]] = []
@@ -664,173 +660,271 @@ def display_greeting():
     """Display welcome message on first load."""
     with st.chat_message("assistant"):
         st.markdown(
-            "👋 Hi! I'm **MediaMCP**, your intelligent local media and file assistant.\n\n"
-            "I can help you:\n"
-            "- 📂 Create, read, organize, or search files across formats (PDF, Office, Code, Data)\n"
-            "- 🖼️ Inspect photos, analyze camera EXIF/GPS, or search semantically\n"
-            "- 🎬 Preview images, videos, and media files directly in the chat\n"
-            "- 🔎 Search the web with live summarization\n\n"
-            "👉 Use the **sidebar** to manage conversations, folders, and model settings. What would you like to do?"
+            "👋 Hi! I'm **MediaMCP**, your local media and file assistant.\n\n"
+            f"{describe_for_user(list_capabilities(get_hub()))}\n\n"
+            "What would you like to do?"
         )
 
 
-def display_chat_history():
-    """Render all messages from the active session chat history."""
+def _place(filled: Any) -> Any:
+    """A spot on the page that also counts when there is nothing to show in it."""
+    return st.container() if filled else st.empty()
+
+
+def display_chat_history() -> Any:
+    """
+    Render all messages from the active session chat history. Returns the spot for
+    the Retry button in the last message, or None if that has a proper answer.
+    """
     msgs = st.session_state.messages
+    retry_spot = None
     for idx, message in enumerate(msgs):
+        unanswered = idx == len(msgs) - 1 and (message.get("failed") or message["role"] == "user")
         with st.chat_message(message["role"]):
             if message["role"] == "assistant":
+                # The same four places as in _process_agent_response. With fewer, what
+                # was in the others stays visible while the next answer is written.
                 # 1. Assistant reasoning / thinking
-                if message.get("reasoning"):
-                    with st.expander("🧠 Reasoning & Steps", expanded=False):
-                        formatted_reasoning = "\n".join(
-                            [f"> {line}" for line in message["reasoning"].strip().split("\n")]
-                        )
-                        st.markdown(formatted_reasoning)
+                reasoning = (message.get("reasoning") or "").strip()
+                with _place(reasoning):
+                    if reasoning:
+                        with st.expander("Reasoning"):
+                            st.markdown("\n".join(f"> {line}" for line in reasoning.split("\n")))
 
                 # 2. Thought process — pre/inter-tool monologue + tool calls
                 monologue = (message.get("monologue") or "").strip()
                 tcs = message.get("tool_calls") or []
-                if monologue or tcs:
-                    with st.expander("🧠 Thought process", expanded=False):
-                        if monologue:
-                            st.markdown(monologue)
-                            if tcs:
-                                st.markdown("---")
-                        for tc in tcs:
-                            _render_tool_call_expander(tc, expanded=False)
+                with _place(monologue or tcs):
+                    if monologue or tcs:
+                        render_thought_process(monologue, tcs)
 
-                # 3. Render text and media inline in order
-                _render_content_inline(message["content"], key_prefix=f"hist{idx}")
+                # 3. Where the status was
+                st.empty()
 
-                # 4. Message info button hover (model, provider, tokens)
-                _render_message_info_button(message)
+                # 4. Text and media inline in order, then model, provider and tokens
+                with st.container():
+                    _render_content_inline(message["content"], f"hist{idx}")
+                    if unanswered:
+                        retry_spot = st.empty()
+                    _render_message_info_button(message)
             else:
                 st.markdown(message["content"])
 
                 # Display user-uploaded files
                 if message.get("file_path"):
-                    _display_user_files(message["file_path"])
+                    _display_user_files(message["file_path"], f"hist{idx}")
+                if unanswered:
+                    retry_spot = st.empty()
+    return retry_spot
 
 
-def _display_user_files(file_path: Any):
-    """Display files uploaded by user in chat history.
-
-    Images and videos are collapsed by default so attachments do not
-    dominate the chat. Images render as small thumbnails (4 per row,
-    capped at ~240px); videos render via `st.video` (local path, with
-    playback controls) inside a width-constrained column.
-    """
-    file_paths = file_path if isinstance(file_path, list) else [file_path]
-    if not file_paths or file_paths == ["None"]:
+def _display_user_files(file_path: Any, key: str):
+    """A card for each attached file. Several are in a section that can be closed."""
+    paths = [Path(p) for p in (file_path if isinstance(file_path, list) else [file_path]) if p != "None"]
+    if not paths:
         return
-
-    image_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff"}
-    video_exts = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".wmv"}
-
-    image_paths = [p for p in file_paths if Path(p).suffix.lower() in image_exts]
-    video_paths = [p for p in file_paths if Path(p).suffix.lower() in video_exts]
-    other_files = [
-        p for p in file_paths
-        if p not in image_paths and p not in video_paths
-    ]
-
-    if image_paths:
-        label = f"🖼️ {len(image_paths)} image{'s' if len(image_paths) != 1 else ''} attached"
-        with st.expander(label, expanded=False):
-            # NOTE: width="stretch" serves the full-res image and lets the
-            # browser scale it to the column — passing an int width (e.g. 240)
-            # makes Streamlit downsample server-side, which looks soft and
-            # discards detail. Compactness comes from the collapsed expander
-            # + 4-per-row grid, not from downsampling.
-            _render_image_grid(image_paths, num_cols=4, thumb_width="stretch")
-    if video_paths:
-        label = f"🎬 {len(video_paths)} video{'s' if len(video_paths) != 1 else ''} attached"
-        with st.expander(label, expanded=False):
-            for vp in video_paths:
-                _render_video_player(vp, constrain_width=True)
-    if other_files:
-        for fp in other_files:
-            _render_file_download_button(fp)
+    allow_attached(paths)
+    if len(paths) == 1:
+        _render_user_files(paths, key)
+    else:
+        size = total_size(paths)
+        label = f"{len(paths)} files" + (f" :gray[· {size}]" if size else "")
+        with st.container(key=f"files_{key}", width=CARD_WIDTH):
+            with st.expander(label):
+                _render_user_files(paths, key)
 
 
-def _render_file_download_button(file_path: str):
-    """Render download button for non-media files."""
-    filename = os.path.basename(file_path)
-    try:
-        with open(file_path, "rb") as f:
-            data = f.read()
-
-        mime_type = _get_mime_type(filename)
-        st.download_button(
-            label=f"📄 {filename}",
-            data=data,
-            file_name=filename,
-            mime=mime_type,
-            width="content",
+def _render_user_files(paths: List[Path], key: str):
+    here = is_this_computer()
+    for number, path in enumerate(paths):
+        # A copy is maybe from that other computer, so it can have it back.
+        render_file_row(
+            path, f"{key}_{number}", here, download=is_copy(path), in_list=len(paths) > 1, preview=_preview_of(path)
         )
-    except Exception as e:
-        st.caption(f"📄 `{filename}` (local file)")
 
 
-def _get_mime_type(filename: str) -> str:
-    """Determine MIME type based on file extension."""
-    ext = Path(filename).suffix.lower()
-    mime_types = {
-        ".txt": "text/plain",
-        ".md": "text/markdown",
-        ".json": "application/json",
-        ".csv": "text/csv",
-        ".pdf": "application/pdf",
-        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".webp": "image/webp",
-        ".mp4": "video/mp4",
-        ".zip": "application/zip",
-    }
-    return mime_types.get(ext, "application/octet-stream")
+def _preview_of(path: Path) -> Any:
+    """What draws this file on the page, if it is something to look at."""
+    ending = path.suffix.lower()
+    if ending in IMAGE_EXTENSIONS:
+        return lambda photo: _display_image_with_exif_fix(str(photo), caption=False)
+    if ending in VIDEO_EXTENSIONS:
+        return lambda video: _render_video_player(str(video), caption=False)
+    return None
 
 
-def handle_user_input(agent: Any):
-    """Handle user input with native stop button, file deduplication, and persistence."""
-    user_input = st.chat_input(
+def handle_user_input(agent: Any, welcome: Any, chat: Any, retry_spot: Any = None):
+    """
+    Take the next message, with native stop button and attached files.
+    One that mentions files outside the allowed folders waits for permission.
+    `welcome` is the spot with the welcome text, which goes once there is a message.
+    `chat` is where the messages are, and `retry_spot` the place for the Retry
+    button in the last one, see display_chat_history.
+    """
+    user_input = st.bottom.chat_input(  # Placed here, it leaves scrolling to chat_scroll.py.
         "Ask me anything...",
-        accept_file=True,
+        accept_file="multiple",
         submit_mode="stop",
     )
 
+    chat_id = st.session_state.get("active_session_id")
     if not user_input:
+        waiting = st.session_state.get("waiting_message")
+        if waiting and waiting["chat_id"] != chat_id:
+            del st.session_state["waiting_message"]  # The user went to another chat.
+        elif waiting:
+            welcome.empty()
+            retry = waiting.get("retry")
+            card = st.empty()
+            with card.container():
+                answer = ask_permission(None if retry else waiting["prompt"], waiting["ask"])
+            if answer:
+                card.empty()
+                del st.session_state["waiting_message"]
+                with chat:
+                    if retry:
+                        _answer(agent, waiting["ask"], answer)
+                    else:
+                        _send_message(agent, waiting["prompt"], waiting["uploads"], waiting["mentioned"],
+                                      waiting["ask"], answer)
+        elif st.session_state.pop("retry_chat", None) == (chat_id or ""):
+            with chat:
+                _retry(agent, chat_id)
+        elif retry_spot:
+            retry_spot.button("🔄 Retry", key="retry_answer", on_click=_prepare_retry, args=(chat_id,))
         return
+    st.session_state.pop("waiting_message", None)
 
     files = getattr(user_input, "files", []) or []
     prompt = (getattr(user_input, "text", "") or "").strip()
 
-    # Save uploaded files with deduplication
-    saved_paths = []
-    duplicate_notices = []
-    for uploaded_file in files:
-        canonical_path, is_dup, _ = save_uploaded_file_deduplicated(uploaded_file, target_dir="uploads")
-        saved_paths.append(canonical_path)
-        if is_dup:
-            duplicate_notices.append(Path(canonical_path).name)
-
-    if duplicate_notices:
-        st.toast(f"ℹ️ Reused existing file(s): {', '.join(duplicate_notices)}")
-
-    if not prompt and not saved_paths:
-        return
-
-    # Handle file-only uploads
     if not prompt:
-        if saved_paths:
-            st.info("📁 Files uploaded (no text entered)")
-            _display_user_files(saved_paths)
+        if files:
+            st.info("📎 Nothing was sent. Attach it again and write what to do with it.")
         return
 
+    welcome.empty()
+    finding = f"Finding the file{'s' if len(files) > 1 else ''} on this computer…"
+    with st.spinner(finding) if files else nullcontext():
+        until = time.monotonic() + SEARCH_ALL_SECONDS
+        saved_paths = [str(_locate(file, until)) for file in files]
+        saved_paths = list(dict.fromkeys(saved_paths))
+    mentioned = find_paths(prompt)
+    attached = _attached_files(st.session_state.messages)
+    ask = [p for p in needing_permission(mentioned, chat_id) if p not in attached]
+    if ask and not is_this_computer():
+        st.warning("To allow files outside the allowed folders, open MediaMCP at localhost on the computer it runs on.")
+    elif ask:
+        st.session_state.waiting_message = {
+            "chat_id": chat_id, "prompt": prompt, "uploads": saved_paths,
+            "mentioned": mentioned, "ask": ask,
+        }
+        st.rerun()
+    with chat:
+        _send_message(agent, prompt, saved_paths, mentioned, ask, "no")
+
+
+def _locate(uploaded_file: Any, until: float = float("inf")) -> Path:
+    """
+    Where the attached file is, saving a copy only if it isn't on this computer.
+    The search ends at `until`, so that many files don't take forever.
+    """
+    content = uploaded_file.getbuffer()
+    original = find_original(uploaded_file.name, content, until) if is_this_computer() else None
+    return original or save_copy(uploaded_file.name, content)
+
+
+def _attached_files(messages: List[Dict[str, Any]]) -> set:
+    """
+    What the user picked with the + button, which the assistant may read for the
+    whole chat. Files mentioned by their path have their own permission.
+    """
+    attached = set()
+    for message in messages:
+        files = message.get("file_path") if message.get("role") == "user" else None
+        if files:
+            files = [files] if isinstance(files, str) else files
+            attached.update({Path(f) for f in files} - set(find_paths(message.get("content") or "")))
+    return attached
+
+
+def _send_message(
+    agent: Any, prompt: str, uploads: List[str], mentioned: List[Path], ask: List[Path], answer: str
+):
+    """
+    Save the user's message and answer it. `ask` are the mentioned files that
+    needed permission, and `answer` is "once", "chat" or "no".
+    """
+    allowed = set(allowed_in_chat(st.session_state.get("active_session_id")))
+    if answer != "no":
+        allowed.update(ask)
+    allowed.update(_attached_files(st.session_state.messages))
+    with allow_reading(allowed):
+        files = [str(p) for p in mentioned if p.is_file() and can_read(p)]
+        saved_paths = list(dict.fromkeys([*uploads, *files]))
+    _save_and_show_message(prompt, saved_paths)
+    _answer(agent, ask, answer)
+
+
+def _answer(agent: Any, ask: List[Path], answer: str):
+    """Answer the last message, with the access that the user gave for it."""
+    chat_id = st.session_state.get("active_session_id")
+    allowed = set(allowed_in_chat(chat_id))
+    if answer != "no":
+        allowed.update(ask)
+    if answer == "chat":
+        allowed_in_chat(chat_id).update(ask)
+    allowed.update(_attached_files(st.session_state.messages))
+    # "Once" is for one message, which includes trying again if the answer fails.
+    st.session_state.message_access = (chat_id, allowed)
+
+    if not agent:
+        st.warning("⚠️ Agent is not initialized. Please check the console for errors.")
+        return
+    with allow_reading(allowed):
+        _process_agent_response(agent)
+    if st.session_state.messages[-1].get("failed"):
+        st.rerun()  # Shows the Retry button.
+    if name_new_chat(st.session_state.active_session_id):
+        st.rerun()  # The chat list then waits for the name.
+
+
+def _prepare_retry(chat_id: Optional[str]):
+    """Take the failed answer away before the page is drawn again."""
+    messages = st.session_state.messages
+    if messages and messages[-1].get("failed"):
+        failed = messages.pop()
+        if failed.get("id"):
+            chat_store.delete_message(failed["id"])
+    st.session_state.retry_chat = chat_id or ""
+
+
+def _retry(agent: Any, chat_id: Optional[str]):
+    """Answer the last message again, asking for file access only if it was lost."""
+    messages = st.session_state.messages
+    if not messages or messages[-1]["role"] != "user":
+        return
+    message = messages[-1]
+    given_to, given = st.session_state.get("message_access", (None, set()))
+    if given_to != chat_id:
+        given = set()
+    given = given | _attached_files(messages)
+
+    files = message.get("file_path") or []
+    files = [files] if isinstance(files, str) else files
+    paths = [Path(f) for f in files] + find_paths(message.get("content") or "")
+    ask = [
+        p for p in needing_permission(list(dict.fromkeys(paths)), chat_id)
+        if not any(p.is_relative_to(g) for g in given)
+    ]
+    if ask and is_this_computer():
+        st.session_state.waiting_message = {"chat_id": chat_id, "ask": ask, "retry": True}
+        st.rerun()
+    _answer(agent, list(given), "once")
+
+
+def _save_and_show_message(prompt: str, saved_paths: List[str]):
+    """Add the user's message to the chat, the history and the page."""
     file_path_value = (
         saved_paths[0]
         if len(saved_paths) == 1
@@ -869,11 +963,7 @@ def handle_user_input(agent: Any):
 
         active_session_id = chat_store.create_session(title=initial_title)
         st.session_state.active_session_id = active_session_id
-        try:
-            from utils.session_url import sync_session_url
-            sync_session_url(active_session_id)
-        except Exception:
-            pass
+        sync_session_url(active_session_id)
 
     chat_store.add_message(
         session_id=active_session_id,
@@ -890,13 +980,7 @@ def handle_user_input(agent: Any):
     with st.chat_message("user"):
         st.markdown(prompt)
         if saved_paths:
-            _display_user_files(saved_paths)
-
-    # Process with agent
-    if agent:
-        _process_agent_response(agent)
-    else:
-        st.warning("⚠️ Agent is not initialized. Please check the console for errors.")
+            _display_user_files(saved_paths, "new")
 
 
 def _process_agent_response(agent: Any):
@@ -915,31 +999,7 @@ def _process_agent_response(agent: Any):
         def _set_status(label: str):
             """Show status as normal text with spinner on the left (no box)."""
             with status_holder.container():
-                st.markdown(
-                    """
-                    <style>
-                    @keyframes mediamcp-spin { to { transform: rotate(360deg); } }
-                    .mediamcp-status {
-                        display: flex;
-                        align-items: center;
-                        gap: 8px;
-                        color: var(--text-color);
-                        opacity: 0.75;
-                        font-size: 0.9rem;
-                        padding: 0.25rem 0;
-                    }
-                    .mediamcp-spinner {
-                        display: inline-block;
-                        width: 14px;
-                        height: 14px;
-                        border: 2px solid rgba(128, 128, 128, 0.3);
-                        border-top-color: currentColor;
-                        border-radius: 50%;
-                        animation: mediamcp-spin 0.8s linear infinite;
-                        flex-shrink: 0;
-                    }
-                    </style>
-                    """
+                st.markdown(  # Styled in app.py.
                     '<div class="mediamcp-status"><span class="mediamcp-spinner"></span>'
                     f"<span>{label}</span></div>",
                     unsafe_allow_html=True,
@@ -950,17 +1010,23 @@ def _process_agent_response(agent: Any):
         message_placeholder = st.empty()
 
         # Dynamic prompt template
-        date_str = f"Current Date and Time: {datetime.datetime.now()}"
+        # Without the time, which every message has. Providers reuse what they have read
+        # before up to the first difference, so this would make them read it all again.
+        date_str = datetime.datetime.now().astimezone().strftime(
+            "Today's date: %A, %B %d, %Y. The user's time zone is %Z; mention it only when it matters."
+        )
         config = load_config()
         custom_instructions = (
             getattr(config, "llm_custom_instructions", None)
             or getattr(config, "llm_system_prompt", "")
         ).strip()
-        base_prompt = prompts.build_system_prompt(custom_instructions)
+        base_prompt = prompts.build_system_prompt(
+            custom_instructions, describe_for_model(list_capabilities(get_hub()))
+        )
         system_prompt = f"{base_prompt}\n\n{date_str}"
         prompt_template = ChatPromptTemplate.from_messages(
             [
-                ("system", system_prompt),
+                SystemMessage(system_prompt),  # Not a template, so braces are safe.
                 MessagesPlaceholder(variable_name="messages"),
             ]
         )
@@ -978,6 +1044,7 @@ def _process_agent_response(agent: Any):
             "raw_final_answer": "",
             "has_content": False,
             "stopped": False,
+            "failed": False,
             # Accumulated token usage across all model turns in this response
             "token_usage": {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "total_tokens": 0},
         }
@@ -992,31 +1059,13 @@ def _process_agent_response(agent: Any):
             else:
                 state["monologue"] = cleaned
 
-        def _render_live_thought_process(expanded: bool = True):
-            """Live Thought process view: monologue + actual tool-call entries.
-
-            Always collapsed — Streamlit keeps the first expanded=True state
-            sticky, so auto-opening live leaves the tool stuck open in the
-            final / history view. Progress is shown via the status text.
-            """
+        def _render_live_thought_process():
+            """What was said and done so far, while the answer is still coming."""
             mono = state["monologue"].strip()
             tcs = list(state["tool_calls_data"].values())
-            if not mono and not tcs:
-                return
-            with tool_calls_placeholder.container():
-                with st.expander("🧠 Thought process", expanded=expanded):
-                    if mono:
-                        st.markdown(mono)
-                    if mono and tcs:
-                        st.markdown("---")
-                    for tc in tcs:
-                        # Never auto-open live; user expands manually.
-                        # Arguments auto-opens once the tool itself is opened.
-                        _render_tool_call_expander(tc, expanded=False)
-
-        def _render_monologue_preview(expanded: bool = True):
-            """Legacy wrapper — now renders full live thought process."""
-            _render_live_thought_process(expanded=expanded)
+            if mono or tcs:
+                with tool_calls_placeholder.container():
+                    render_thought_process(mono, tcs, live=True)
 
         def _flush_turn_as_monologue():
             """Current turn ended with tool calls -> its text was narration."""
@@ -1031,7 +1080,7 @@ def _process_agent_response(agent: Any):
                 message_placeholder.empty()
             else:
                 message_placeholder.markdown(state["final_answer"] + "▌")
-            _render_monologue_preview(expanded=True)
+            _render_live_thought_process()
 
         def _flush_turn_as_final():
             """Current turn had no tool calls -> its text is (part of) the answer."""
@@ -1060,20 +1109,20 @@ def _process_agent_response(agent: Any):
             return False
 
         async def stream_agent_response(state_dict):
-            # Context compaction: send last 10 messages to avoid token blowouts
-            recent_msgs = (
-                st.session_state.messages[-10:]
-                if len(st.session_state.messages) > 10
-                else st.session_state.messages
-            )
+            recent_msgs = _recent_messages(st.session_state.messages)
             _debug_log(f"recent_msgs count: {len(recent_msgs)}")
 
-            images = newest_images(recent_msgs)
+            # A photo allowed for one earlier message isn't read again.
+            images = {p for p in newest_images(recent_msgs) if can_read(p)}
             if images and not accepts_images(config):
                 images = set()
+            images = {p for p in images if image_block(p)}  # Leave out unreadable ones.
+            context = ChatContext.create(recent_msgs[-1].get("content"), images)
 
             message_tuples = []
             for msg in recent_msgs:
+                if msg.get("failed"):
+                    continue  # An error message, not something the model said.
                 role = msg.get("role", "user")
                 if role == "user":
                     content = _format_message_for_agent(msg, images)
@@ -1092,6 +1141,8 @@ def _process_agent_response(agent: Any):
             events_gen = agent.astream_events(
                 {"messages": formatted_messages},
                 version="v2",
+                context=context,
+                config={"recursion_limit": MAX_STEPS},  # Otherwise astream_events sets it to 25.
             )
             _debug_log(f"events_gen type: {type(events_gen)}")
             if inspect.iscoroutine(events_gen):
@@ -1141,7 +1192,7 @@ def _process_agent_response(agent: Any):
                                     state_dict["reasoning"] += r_piece
                                     _set_status("Thinking...")
                                     with reasoning_placeholder.container():
-                                        with st.expander("🧠 Reasoning & Steps", expanded=False):
+                                        with st.expander("Reasoning"):
                                             st.markdown(state_dict["reasoning"])
                             elif "tool" in b_type or "function" in b_type:
                                 # tool_call_chunk / function_call_chunk -> narration turn
@@ -1174,7 +1225,7 @@ def _process_agent_response(agent: Any):
                             state_dict["reasoning"] += reasoning_piece
                             _set_status("Thinking...")
                             with reasoning_placeholder.container():
-                                with st.expander("🧠 Reasoning & Steps", expanded=False):
+                                with st.expander("Reasoning"):
                                     st.markdown(state_dict["reasoning"])
 
                         text_piece = ""
@@ -1245,7 +1296,7 @@ def _process_agent_response(agent: Any):
                     tc_name = event.get("name", "Tool")
                     tc_args = event.get("data", {}).get("input", {})
                     _debug_log(f"  on_tool_start: name={tc_name}, args={tc_args}, run_id={tc_id}")
-                    _set_status(f"Running {tc_name}...")
+                    _set_status(f"{tool_title(tc_name)}...")
 
                     tc_data = {
                         "id": tc_id,
@@ -1254,16 +1305,18 @@ def _process_agent_response(agent: Any):
                         "output": None,
                         "is_error": False,
                         "status": "running",
+                        "started": time.monotonic(),
                     }
                     state_dict["tool_calls_data"][tc_id] = tc_data
-                    # Live: keep Thought process open, tool collapsed (status line shows progress).
-                    _render_live_thought_process(expanded=True)
+                    _render_live_thought_process()
 
-                elif event_name == "on_tool_end":
+                elif event_name in ("on_tool_end", "on_tool_error"):
                     tc_id = event.get("run_id")
                     raw_output = event.get("data", {}).get("output")
                     _debug_log(f"  on_tool_end: run_id={tc_id}, raw_output={repr(raw_output)[:200]}")
                     clean_output, is_err = _parse_tool_output(raw_output)
+                    if event_name == "on_tool_error":
+                        clean_output, is_err = str(event.get("data", {}).get("error") or ""), True
 
                     tc_data = state_dict["tool_calls_data"].get(tc_id)
                     if not tc_data:
@@ -1276,10 +1329,10 @@ def _process_agent_response(agent: Any):
                         tc_data["output"] = clean_output
                         tc_data["is_error"] = is_err
                         tc_data["status"] = "error" if is_err else "success"
+                        tc_data["seconds"] = round(time.monotonic() - tc_data["started"], 2)
 
                     _set_status("Analyzing results...")
-                    # Live: keep Thought process open, tool collapsed.
-                    _render_live_thought_process(expanded=True)
+                    _render_live_thought_process()
 
             # Stream ended mid-turn (e.g. stop / error): route any leftover text.
             leftover = (state_dict.get("turn_text") or "").strip()
@@ -1315,11 +1368,13 @@ def _process_agent_response(agent: Any):
                 _stream_exception = e
             elif err_name == "RuntimeError" and "already running" in str(e).lower():
                 friendly = "A previous response is still streaming. Please wait or press Stop, then try again."
+                state["failed"] = True
                 state["raw_final_answer"] += f"\n\n{friendly}"
                 state["final_answer"] += f"\n\n{friendly}"
             else:
                 # LLM / streaming error — saved as normal chat message only (no st.warning to avoid duplicate)
                 friendly = _format_llm_error(e)
+                state["failed"] = True
                 state["raw_final_answer"] += f"\n\n{friendly}"
                 state["final_answer"] += f"\n\n{friendly}"
         finally:
@@ -1332,7 +1387,7 @@ def _process_agent_response(agent: Any):
                 )
                 reasoning_placeholder.empty()
                 with reasoning_placeholder.container():
-                    with st.expander("🧠 Reasoning & Steps", expanded=False):
+                    with st.expander("Reasoning"):
                         st.markdown(formatted_reasoning)
 
             # Prepare serializable tool calls
@@ -1343,7 +1398,8 @@ def _process_agent_response(agent: Any):
                     "args": tc.get("args"),
                     "output": tc.get("output"),
                     "is_error": tc.get("is_error", False),
-                    "status": tc.get("status", "success"),
+                    "status": finished_state(tc),
+                    "seconds": tc.get("seconds"),
                 }
                 for tc in state["tool_calls_data"].values()
             ]
@@ -1376,13 +1432,7 @@ def _process_agent_response(agent: Any):
             if monologue or serializable_tool_calls:
                 tool_calls_placeholder.empty()
                 with tool_calls_placeholder.container():
-                    with st.expander("🧠 Thought process", expanded=False):
-                        if monologue:
-                            st.markdown(monologue)
-                            if serializable_tool_calls:
-                                st.markdown("---")
-                        for tc in serializable_tool_calls:
-                            _render_tool_call_expander(tc, expanded=False)
+                    render_thought_process(monologue, serializable_tool_calls)
 
             # Collect final provider/model and token usage for metadata
             cfg_now = load_config()
@@ -1402,18 +1452,19 @@ def _process_agent_response(agent: Any):
                 "provider": asst_provider,
                 "model": asst_model,
                 "token_usage": asst_token_usage,
+                "failed": state["failed"],
             }
             st.session_state.messages.append(assistant_msg)
 
             # Render info hover button (model, provider, token counts)
             with message_placeholder.container():
-                _render_content_inline(final_answer, key_prefix="live")
+                _render_content_inline(final_answer, "live")
                 _render_message_info_button(assistant_msg)
 
             # Persist to SQLite
             active_session_id = st.session_state.get("active_session_id")
             if active_session_id:
-                chat_store.add_message(
+                assistant_msg["id"] = chat_store.add_message(
                     session_id=active_session_id,
                     role="assistant",
                     content=final_answer,
@@ -1424,32 +1475,62 @@ def _process_agent_response(agent: Any):
                     model=asst_model,
                     token_usage=asst_token_usage,
                 )
+                if state["failed"]:
+                    chat_store.mark_failed(assistant_msg["id"])
 
             if _stream_exception:
                 raise _stream_exception
 
 
+def _recent_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    The end of the chat, to keep requests small. Older messages are left out several
+    at a time: if the start moved with every message, no provider could reuse it.
+    """
+    several = 6  # An even number, so that it starts with a question.
+    return messages[max(0, len(messages) - RECENT_MESSAGES) // several * several :]
+
+
 def _format_message_for_agent(msg: Dict[str, Any], images: set = frozenset()) -> Any:
     """
-    Format message for agent consumption with clean file details.
+    Format message for agent consumption: when it was sent, what is attached, and
+    the text. Only the user's messages, since models copy what theirs look like.
     Attachments listed in `images` are included for the model to look at.
     """
     if msg.get("role") != "user":
         return msg.get("content", "")
 
+    text = msg.get("content") or ""
+    if msg.get("timestamp"):
+        text = f"[Sent {msg['timestamp']}]\n{text}"
+
     uploaded = msg.get("file_path")
     if uploaded and uploaded != "None" and uploaded != ["None"]:
-        uploaded_txt = str(uploaded)
+        files = uploaded if isinstance(uploaded, list) else [uploaded]
+        uploaded_txt = "".join(f"\n  - {shown(f)}" for f in files)
         blocks = [image_block(p) for p in attached_images(msg) if p in images]
         blocks = [b for b in blocks if b]
-        seen = "- The uploaded images are included below, so look at them directly.\n" if blocks else ""
+        if not all(is_copy(f) for f in files):
+            uploaded_txt += "\n  (the user's own files, not copies)"
+        if all(can_read(f) for f in files):
+            uploaded_txt += (
+                "\n  You may read them at exactly these paths, even outside the allowed folders. "
+                "Don't look for them anywhere else."
+            )
+        seen = ""
+        if blocks:
+            seen = "- The attached images are included below, so look at them directly.\n"
+            left_out = [shown(p) for p in attached_images(msg) if p not in images]
+            if left_out:
+                seen = (
+                    f"- {len(blocks)} of the attached images are included below. These are not, so look "
+                    f"at them with inspect_image if you need them: {', '.join(left_out)}\n"
+                )
         text = (
-            f"Message details:\n"
-            f"- Sent at: {msg.get('timestamp', '')}\n"
-            f"- Uploaded file: {uploaded_txt}\n"
-            f"{seen}"
+            f"{text}\n"
             f"---\n"
-            f"Message content:\n{msg.get('content', '')}"
+            f"- Attached files:{uploaded_txt}\n"
+            f"{seen}"
         )
         return [{"type": "text", "text": text}, *blocks] if blocks else text
-    return msg.get("content", "")
+    return text

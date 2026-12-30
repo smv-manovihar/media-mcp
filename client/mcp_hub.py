@@ -204,6 +204,19 @@ class McpHub:
             self.version += 1
             return True
 
+    def check(self, server: ServerConfig) -> ServerStatus:
+        """Try out a server that isn't in the settings, then disconnect again."""
+
+        async def attempt():
+            connection = _Connection(server)
+            try:
+                await connection.open()
+                return connection.status
+            finally:
+                await connection.close()
+
+        return self._run(attempt())
+
     def reconnect(self, server_id: str) -> None:
         """Drop one server; the next sync connects to it again."""
         with self._lock:

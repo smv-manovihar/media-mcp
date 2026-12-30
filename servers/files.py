@@ -3,17 +3,26 @@ import os
 import shutil
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from mcp.server import MCPServer
+from pydantic import Field
+from typing_extensions import TypedDict
 
 import utils.fileops_utils as file_utils
 from config.settings import load_config
 from helpers import helpers
-from servers.access import ADDITIVE, DESTRUCTIVE, READ_ONLY, safe_path, safe_paths
+from servers.access import ADDITIVE, DESTRUCTIVE, READ_ONLY, safe_path, safe_paths, shown
+from servers.inputs import Extension, FullPath, Page, PathOrPaths
 from utils import database, file_index
 from utils.deduplication import clean_duplicate_uploads
 from utils.universal_parser import UniversalParser
+
+
+class Move(TypedDict):
+    src: str
+    dest: str
+
 
 mcp = MCPServer("files", title="Files", log_level="WARNING")
 
@@ -31,26 +40,20 @@ def _reindex(path: Path) -> None:
 
 @mcp.tool(annotations=READ_ONLY)
 def allowed_paths():
-    """
-    Returns the list of allowed directories (and subdirs) for operations, plus media-indexed paths.
-    Returns: Dict with 'allowed_paths' and 'media_indexed_paths' as lists of strings.
-    """
+    """List the folders you may work in, and the folders whose photos are indexed for search."""
     config = load_config()
     return {
-        "allowed_paths": [str(p) for p in config.allowed_paths],
-        "media_indexed_paths": [str(p) for p in config.media_index_allowed_paths],
+        "allowed_paths": [shown(p) for p in config.allowed_paths],
+        "media_indexed_paths": [shown(p) for p in config.media_index_allowed_paths],
     }
 
 
 @mcp.tool(annotations=READ_ONLY)
 def current_directory():
-    """
-    Returns the primary working directory (first allowed path) as a dict with 'path' key.
-    Returns error dict if not in allowed paths.
-    """
+    """Get the folder the app runs in, if you may work there."""
     try:
         cwd = safe_path(str(Path.cwd()))
-        return {"path": str(cwd)}
+        return {"path": shown(cwd)}
     except Exception:
         return {"error": "Current directory is not within the allowed paths."}
 
@@ -58,25 +61,15 @@ def current_directory():
 @mcp.tool(annotations=READ_ONLY)
 def list_directory(
     path: str,
-    full_path: bool = False,
-    page: int = 1,
-    page_size: int = 30,
-    extension: Optional[str] = None,
-    file_type: Optional[str] = None,
+    full_path: FullPath = False,
+    page: Page = 1,
+    page_size: Annotated[int, Field(description="Items per page, 1-50")] = 30,
+    extension: Extension = None,
+    file_type: Optional[Literal["file", "directory"]] = None,
 ):
-    """
-    Lists directory contents with pagination and optional filters to protect LLM context.
-    Args:
-    - path (str, required): Directory path.
-    - full_path (bool, optional): Return absolute paths (default: False, relative names).
-    - page (int, optional): Page number starting at 1 (default: 1).
-    - page_size (int, optional): Max items per page, 1-50 (default: 30).
-    - extension (str, optional): Filter by file extension (e.g. '.jpg', 'png', '.txt').
-    - file_type (str, optional): Filter by 'file' or 'directory'.
-    Returns: Dict with 'items' list, 'page', 'page_size', 'total_items', 'total_pages', 'has_more'.
-    """
+    """List what is in a folder, one page at a time. 'has_more' says if there is another page."""
     try:
-        base = safe_path(path)
+        base = safe_path(path, reading=True)
         if not base.is_dir():
             return {"error": f"'{path}' is not a valid directory"}
 
@@ -95,7 +88,7 @@ def list_directory(
                     continue
             all_entries.append(
                 {
-                    "name": str(p if full_path else p.name),
+                    "name": shown(p if full_path else p.name),
                     "type": t,
                 }
             )
@@ -118,14 +111,8 @@ def list_directory(
 
 
 @mcp.tool(annotations=ADDITIVE)
-def create_directory(path: Union[str, List[str]], full_path: bool = False):
-    """
-    Creates directory(ies), including parents. Supports batch via list (max 50).
-    Args:
-    - path (str|List[str], required): Path(s) to create.
-    - full_path (bool, optional): Return absolute paths in failed (default: False).
-    Returns: {"success": True} on full success, else {"success_count": int, "failed": list of dicts {'path': str, 'error': str}} or {'error': str}.
-    """
+def create_directory(path: PathOrPaths, full_path: FullPath = False):
+    """Create up to 50 folders, including missing parent folders. Lists any that failed."""
     try:
         dir_paths = safe_paths(path)
         if len(dir_paths) > 50:
@@ -138,7 +125,7 @@ def create_directory(path: Union[str, List[str]], full_path: bool = False):
             except Exception as e:
                 failed.append(
                     {
-                        "path": str(dir_path if full_path else dir_path.name),
+                        "path": shown(dir_path if full_path else dir_path.name),
                         "error": str(e),
                     }
                 )
@@ -153,29 +140,21 @@ def create_directory(path: Union[str, List[str]], full_path: bool = False):
 
 @mcp.tool(annotations=READ_ONLY)
 def read_file(
-    path: Union[str, List[str]],
-    full_path: bool = False,
-    skip_chars: int = 0,
-    max_chars: int = 2000,
-    page: int = 1,
+    path: PathOrPaths,
+    full_path: FullPath = False,
+    skip_chars: Annotated[int, Field(description="Start after this many characters")] = 0,
+    max_chars: Annotated[int, Field(description="Characters per file, 100-4000")] = 2000,
+    page: Annotated[int, Field(description="Page of a PDF, starting at 1")] = 1,
 ) -> Dict[str, Any]:
     """
-    Reads file(s) contents cleanly using the Universal Parser.
-    Supports PDF, DOCX, XLSX, PPTX, CSV, IPYNB, Code, Text, Archives, and Media metadata.
-    Strictly bounded by max_chars to protect LLM context.
-    Args:
-    - path (str|List[str], required): File path(s). Max 5 files per call.
-    - full_path (bool, optional): Return absolute paths (default: False).
-    - skip_chars (int, optional): Skip first n chars (default: 0).
-    - max_chars (int, optional): Max chars per file, capped at 4000 (default: 2000).
-    - page (int, optional): Page number for paginated documents like PDF (default: 1).
-    Returns: Dict with 'results' list of dicts {'path': str, 'format': str, 'content': str, 'is_truncated': bool, 'total_bytes': int}.
+    Read up to 5 files: PDF, Word, Excel, PowerPoint, CSV, notebooks, code, text and archives.
+    Long files come in parts: 'is_truncated' says if there is more, which skip_chars or page gets.
     """
     try:
         max_chars = max(100, min(int(max_chars), 4000))
         skip_chars = max(0, int(skip_chars))
         page = max(1, int(page))
-        file_paths = safe_paths(path)
+        file_paths = safe_paths(path, reading=True)
         if len(file_paths) > 5:
             return {"error": f"Too many files requested ({len(file_paths)}). Max 5 files per call to prevent context overflow."}
 
@@ -191,7 +170,7 @@ def read_file(
                 if not full_path:
                     parsed["path"] = file_path.name
                 else:
-                    parsed["path"] = str(file_path)
+                    parsed["path"] = shown(file_path)
                 results.append(parsed)
             except Exception as e:
                 results.append({"path": file_path.name, "error": str(e)})
@@ -204,25 +183,16 @@ def read_file(
 def write_file(
     path: str,
     content: str,
-    append: bool = False,
-    overwrite: bool = False,
-    full_path: bool = False,
+    append: Annotated[bool, Field(description="Add to the end of an existing file")] = False,
+    overwrite: Annotated[bool, Field(description="Replace an existing file")] = False,
+    full_path: FullPath = False,
 ):
-    """
-    Writes text to file. Requires append or overwrite if file exists.
-    Args:
-    - path (str, required): File path.
-    - content (str, required): Text to write.
-    - append (bool, optional): Append if True (default: False).
-    - overwrite (bool, optional): Overwrite if True (default: False).
-    - full_path (bool, optional): Return absolute path in error (default: False).
-    Returns: {"success": True} or {'error': str}.
-    """
+    """Write a text file. If it already exists, set either append or overwrite."""
     try:
         file_path = safe_path(path)
         if (not overwrite and not append) and file_path.exists():
             return {
-                "error": f"File already exists at {str(file_path if full_path else file_path.name)}. Use overwrite=True or append=True."
+                "error": f"File already exists at {shown(file_path if full_path else file_path.name)}. Use overwrite=True or append=True."
             }
 
         file_path.parent.mkdir(parents=True, exist_ok=True)
@@ -245,16 +215,11 @@ def write_file(
 
 @mcp.tool(annotations=DESTRUCTIVE)
 def delete(
-    path: Union[str, List[str]], recursive: bool = False, full_path: bool = False
+    path: PathOrPaths,
+    recursive: Annotated[bool, Field(description="Also delete folders that aren't empty, with everything in them")] = False,
+    full_path: FullPath = False,
 ):
-    """
-    Deletes file(s)/dir(s). For dirs: recursive=True deletes contents (irreversible).
-    Args:
-    - path (str|List[str], required): Path(s) to delete.
-    - recursive (bool, optional): Delete non-empty dirs (default: False, only empty dirs).
-    - full_path (bool, optional): Return absolute paths in failed (default: False).
-    Returns: {"success": True} on full success, else {"success_count": int, "failed": list of dicts {'path': str, 'error': str}} or {'error': str}.
-    """
+    """Delete files or folders for good; they don't go to the recycle bin. Lists any that failed."""
     try:
         paths_to_delete = safe_paths(path, removing=True)
         failed = []
@@ -263,7 +228,7 @@ def delete(
                 if not p.exists():
                     failed.append(
                         {
-                            "path": str(p if full_path else p.name),
+                            "path": shown(p if full_path else p.name),
                             "error": "Path not found",
                         }
                     )
@@ -289,11 +254,11 @@ def delete(
                         f"Directory is not empty. Use recursive=True to delete it."
                     )
                 failed.append(
-                    {"path": str(p if full_path else p.name), "error": error_msg}
+                    {"path": shown(p if full_path else p.name), "error": error_msg}
                 )
             except Exception as e:
                 failed.append(
-                    {"path": str(p if full_path else p.name), "error": str(e)}
+                    {"path": shown(p if full_path else p.name), "error": str(e)}
                 )
         if not failed:
             return {"success": True}
@@ -306,18 +271,13 @@ def delete(
 
 @mcp.tool(annotations=DESTRUCTIVE)
 def copy_file(
-    src: Union[str, List[str]], dest: Union[str, Path], full_path: bool = False
+    src: PathOrPaths,
+    dest: Annotated[str, Field(description="New path, or the folder to copy into. Must be a folder for several files")],
+    full_path: FullPath = False,
 ):
-    """
-    Copies file(s) to dest. For multiple src, dest must be dir.
-    Args:
-    - src (str|List[str], required): Source file path(s).
-    - dest (str|Path, required): Destination path or dir.
-    - full_path (bool, optional): Return absolute paths in failed (default: False).
-    Returns: {"success": True} on full success, else {"success_count": int, "failed": list of dicts {'src': str, 'error': str}} or {'error': str}.
-    """
+    """Copy files, but not folders. Replaces files that have the same name. Lists any that failed."""
     try:
-        src_paths = safe_paths(src)
+        src_paths = safe_paths(src, reading=True)
         dest_path = safe_path(dest)
         if len(src_paths) > 1:
             dest_path.mkdir(parents=True, exist_ok=True)
@@ -327,7 +287,7 @@ def copy_file(
             if not src_path.is_file():
                 failed.append(
                     {
-                        "src": str(src_path if full_path else src_path.name),
+                        "src": shown(src_path if full_path else src_path.name),
                         "error": "Not a file",
                     }
                 )
@@ -346,7 +306,7 @@ def copy_file(
             except Exception as e:
                 failed.append(
                     {
-                        "src": str(src_path if full_path else src_path.name),
+                        "src": shown(src_path if full_path else src_path.name),
                         "error": str(e),
                     }
                 )
@@ -360,15 +320,12 @@ def copy_file(
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
-def move(src: Union[str, List[str]], dest: Union[str, Path], full_path: bool = False):
-    """
-    Moves/renames file(s)/dir(s). For multiple src, dest must be dir.
-    Args:
-    - src (str|List[str], required): Source path(s).
-    - dest (str|Path, required): Destination path or dir.
-    - full_path (bool, optional): Return absolute paths in failed (default: False).
-    Returns: {"success": True} on full success, else {"success_count": int, "failed": list of dicts {'src': str, 'error': str}} or {'error': str}.
-    """
+def move(
+    src: PathOrPaths,
+    dest: Annotated[str, Field(description="New path, or the folder to move into. Must be a folder for several items")],
+    full_path: FullPath = False,
+):
+    """Move or rename files and folders to one place. Lists any that failed."""
     try:
         failed = []
         src_paths, dest_path = safe_paths(src, removing=True), safe_path(dest)
@@ -384,7 +341,7 @@ def move(src: Union[str, List[str]], dest: Union[str, Path], full_path: bool = F
             if not src_path.exists():
                 failed.append(
                     {
-                        "src": str(src_path if full_path else src_path.name),
+                        "src": shown(src_path if full_path else src_path.name),
                         "error": "Source does not exist.",
                     }
                 )
@@ -400,7 +357,7 @@ def move(src: Union[str, List[str]], dest: Union[str, Path], full_path: bool = F
             except Exception as e:
                 failed.append(
                     {
-                        "src": str(src_path if full_path else src_path.name),
+                        "src": shown(src_path if full_path else src_path.name),
                         "error": str(e),
                     }
                 )
@@ -414,14 +371,8 @@ def move(src: Union[str, List[str]], dest: Union[str, Path], full_path: bool = F
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
-def batch_move(moves: List[Dict[str, str]], full_path: bool = False):
-    """
-    Batch moves files/dirs to individual dests.
-    Args:
-    - moves (List[Dict[str, str]], required): List of {'src': str, 'dest': str}.
-    - full_path (bool, optional): Return absolute paths in failed (default: False).
-    Returns: {"success": True} on full success, else {"success_count": int, "failed": list of dicts {'src': str, 'error': str}} or {'error': str}.
-    """
+def batch_move(moves: List[Move], full_path: FullPath = False):
+    """Move or rename several files and folders, each to its own place. Lists any that failed."""
     try:
         failed = []
         for item in moves:
@@ -434,7 +385,7 @@ def batch_move(moves: List[Dict[str, str]], full_path: bool = False):
                 if not src_path.exists():
                     failed.append(
                         {
-                            "src": str(src_path if full_path else src_path.name),
+                            "src": shown(src_path if full_path else src_path.name),
                             "error": "Source does not exist.",
                         }
                     )
@@ -457,29 +408,23 @@ def batch_move(moves: List[Dict[str, str]], full_path: bool = False):
 
 
 @mcp.tool(annotations=READ_ONLY)
-def get_file_info(path: Union[str, List[str]], full_path: bool = False):
-    """
-    Gets metadata for file(s)/dir(s): size, modified/created times, type. Max 25 paths per call.
-    Args:
-    - path (str|List[str], required): Path(s) to query.
-    - full_path (bool, optional): Return absolute paths (default: False).
-    Returns: Dict with 'results' list of dicts {'path': str, 'is_file': bool, 'is_dir': bool, 'size_bytes': int, 'modified': str, 'created': str} or {'error': str}.
-    """
+def get_file_info(path: PathOrPaths, full_path: FullPath = False):
+    """Get the size, type, and created and modified times of up to 25 files or folders."""
     try:
-        file_paths = safe_paths(path)
+        file_paths = safe_paths(path, reading=True)
         if len(file_paths) > 25:
             return {"error": f"Too many paths requested ({len(file_paths)}). Max 25 per call."}
 
         results = []
         for file_path in file_paths:
             if not file_path.exists():
-                results.append({"error": f"{file_path} does not exist"})
+                results.append({"error": f"{shown(file_path)} does not exist"})
                 continue
             try:
                 stat = file_path.stat()
                 results.append(
                     {
-                        "path": str(file_path if full_path else file_path.name),
+                        "path": shown(file_path if full_path else file_path.name),
                         "is_file": file_path.is_file(),
                         "is_dir": file_path.is_dir(),
                         "size_bytes": stat.st_size,
@@ -496,28 +441,17 @@ def get_file_info(path: Union[str, List[str]], full_path: bool = False):
 
 @mcp.tool(annotations=READ_ONLY)
 def search_files(
-    path: str,
-    name: Optional[str] = None,
-    extension: Optional[str] = None,
-    recursive: bool = True,
-    full_path: bool = False,
-    page: int = 1,
-    page_size: int = 20,
+    path: Annotated[str, Field(description="Folder to search in")],
+    name: Annotated[Optional[str], Field(description="Part of the name or path")] = None,
+    extension: Extension = None,
+    recursive: Annotated[bool, Field(description="Include subfolders")] = True,
+    full_path: FullPath = False,
+    page: Page = 1,
+    page_size: Annotated[int, Field(description="Results per page, 1-50")] = 20,
 ):
-    """
-    Searches indexed files with filters and pagination to protect LLM context.
-    Args:
-    - path (str, required): Base directory path.
-    - name (str, optional): Substring in filename.
-    - extension (str, optional): File extension (e.g. '.jpg', 'png', '.txt').
-    - recursive (bool, optional): Search subdirectories (default: True).
-    - full_path (bool, optional): Return absolute paths (default: False).
-    - page (int, optional): Page number (default: 1).
-    - page_size (int, optional): Max results per page, 1-50 (default: 20).
-    Returns: Dict with 'results', 'page', 'page_size', 'total_matches', 'total_pages', 'has_more'.
-    """
+    """Find indexed files by name or type. Files that haven't been scanned yet aren't found; use list_directory for those."""
     try:
-        base = safe_path(path)
+        base = safe_path(path, reading=True)
         if not base.is_dir():
             return {"error": f"'{path}' is not a valid directory"}
 
@@ -543,24 +477,16 @@ def search_files(
 
         where_clause = " AND ".join(conditions)
 
-        # Count total matches
-        count_query = f"SELECT COUNT(*) FROM files WHERE {where_clause}"
         with database.db.cursor() as cur:
-            cur.execute(count_query, params)
-            total_matches = cur.fetchone()[0]
-
-            query = f"""
-                SELECT path FROM files
-                WHERE {where_clause}
-                LIMIT {page_size} OFFSET {(page - 1) * page_size}
-            """
-            cur.execute(query, params)
-            rows = cur.fetchall()
-
-        results = []
-        for row in rows:
-            p = Path(row[0])
-            results.append(str(p if full_path else p.relative_to(base)))
+            cur.execute(f"SELECT path FROM files WHERE {where_clause} ORDER BY path", params)
+            found = [row[0] for row in cur.fetchall()]
+        # Files deleted since the last scan are still in the index.
+        found = [path for path in found if os.path.exists(path)]
+        total_matches = len(found)
+        results = [
+            shown(path if full_path else Path(path).relative_to(base))
+            for path in found[(page - 1) * page_size : page * page_size]
+        ]
 
         total_pages = max(1, (total_matches + page_size - 1) // page_size)
 
@@ -578,12 +504,8 @@ def search_files(
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
-def deduplicate_uploads(directory: str = "uploads") -> Dict[str, Any]:
-    """
-    Scans the uploads directory, groups files by SHA-256 hash, and removes redundant duplicates.
-    Keeps the primary file for each unique hash and reclaims storage space.
-    Returns: Dict with unique_files count, duplicates_removed count, and bytes_reclaimed.
-    """
+def deduplicate_uploads(directory: str) -> Dict[str, Any]:
+    """Delete identical copies directly in a folder, keeping the oldest of each. Says how much space was freed."""
     try:
         resolved = safe_path(directory)
         return clean_duplicate_uploads(str(resolved))

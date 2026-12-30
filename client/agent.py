@@ -3,6 +3,7 @@ import os
 from dotenv import load_dotenv
 
 from langchain.agents import create_agent
+from client.direct_images import ChatContext, DirectImages
 from client.mcp_hub import McpHub
 from config.settings import load_config, PROVIDER_DEFAULTS
 
@@ -29,12 +30,12 @@ def get_llm_model(config):
 
     # Ollama and Custom do not require an API key
     if provider == "ollama":
-        effective_base_url = base_url or "http://localhost:11434/v1"
-        from langchain_openai import ChatOpenAI
-        return ChatOpenAI(
+        from langchain_ollama import ChatOllama
+        return ChatOllama(
             model=model_name,
-            api_key=api_key or "ollama",
-            base_url=effective_base_url,
+            base_url=(base_url or "http://localhost:11434").rstrip("/").removesuffix("/v1"),
+            num_ctx=config.llm_context_length,
+            client_kwargs={"headers": {"Authorization": f"Bearer {api_key}"}} if api_key else {},
             **temp_kwargs,
         )
 
@@ -131,6 +132,7 @@ def config_fingerprint(config) -> tuple:
         (config.llm_model or "").strip(),
         (config.llm_base_url or "").strip(),
         temp_fp,
+        config.llm_context_length,
         key_hash,
     )
 
@@ -141,11 +143,11 @@ def get_hub() -> McpHub:
     return McpHub()
 
 
-@st.cache_resource(ttl=3600)
+@st.cache_resource(ttl=3600, show_spinner="Getting the assistant ready…")
 def init_agent(cache_key=None):
     """
     Build the agent from the configured model and the connected servers' tools.
-    Returns None, after showing why, when the model isn't set up yet.
+    Returns None, after showing why, when that fails.
     NOTE: `cache_key` must NOT start with underscore — Streamlit skips hashing
     underscore-prefixed args, which previously caused stale provider reuse
     (e.g. stuck on Gemini after switching to Groq). Pass config_fingerprint()
@@ -155,9 +157,17 @@ def init_agent(cache_key=None):
     try:
         config = load_config()
         print(f"[init_agent] provider={config.llm_provider} model={config.llm_model}")
-        return create_agent(model=get_llm_model(config), tools=get_hub().tools())
-    except ValueError as e:
-        st.warning(f"⚠️ {e}")
+        middleware = [DirectImages()]
+        if (config.llm_provider or "").lower() == "anthropic":
+            # Claude only reuses what it has read before when asked.
+            from langchain_anthropic.middleware import AnthropicPromptCachingMiddleware
+            middleware.append(AnthropicPromptCachingMiddleware())
+        return create_agent(
+            model=get_llm_model(config),
+            tools=get_hub().tools(),
+            middleware=middleware,
+            context_schema=ChatContext,
+        )
     except Exception as e:
         st.error(f"Failed to initialize agent: {e}")
     return None

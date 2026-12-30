@@ -1,10 +1,25 @@
-"""Images server: search the indexed photo library and inspect single images."""
-from typing import Any, Dict, Optional
+"""Images server: search the indexed photo library and look into single photos and videos."""
+from typing import Annotated, Any, Dict, Optional
 
 from mcp.server import MCPServer
+from PIL import Image
+from pydantic import Field
 
 from config.settings import load_config
-from servers.access import DESTRUCTIVE, READ_ONLY, safe_path
+from servers.access import DESTRUCTIVE, READ_ONLY, safe_path, shown
+from servers.inputs import (
+    CameraMake,
+    CameraModel,
+    City,
+    Country,
+    HasGps,
+    MinHeight,
+    MinScore,
+    MinWidth,
+    Page,
+    TopK,
+)
+from utils.media_info import get_media_details, photo_metadata
 from utils.metadata_export import export_images_metadata_to_path
 from utils.vision import describe_image
 
@@ -20,23 +35,13 @@ def _image_utils():
 
 @mcp.tool(annotations=READ_ONLY)
 def search_images_by_description(
-    query: str,
-    top_k: int = 5,
-    page: int = 1,
-    page_size: int = 10,
-    min_score: Optional[float] = None,
+    query: Annotated[str, Field(description="What the photo shows, in plain words")],
+    top_k: TopK = 5,
+    page: Page = 1,
+    page_size: Annotated[int, Field(description="Results per page, 1-20")] = 10,
+    min_score: MinScore = None,
 ):
-    """
-    Semantically searches indexed local images by text description using local vision model.
-    Results are bounded and ranked by similarity to protect LLM context.
-    Args:
-    - query (str, required): Natural description of the image(s) to find.
-    - top_k (int, optional): Total top candidates to query from index, max 25 (default: 5).
-    - page (int, optional): Page number (default: 1).
-    - page_size (int, optional): Items per page, 1-20 (default: 10).
-    - min_score (float, optional): Minimum cosine similarity score threshold (0.0 to 1.0).
-    Returns: Dict with 'results' (path, similarity score, metadata), 'total_found', 'has_more'.
-    """
+    """Find indexed photos by what they show, best match first."""
     try:
         top_k = max(1, min(int(top_k), 25))
         page = max(1, int(page))
@@ -52,7 +57,7 @@ def search_images_by_description(
             "query": query,
             "results": [
                 {
-                    "path": str(r["path"]),
+                    "path": shown(r["path"]),
                     "similarity": r.get("similarity"),
                     "resolution": r.get("resolution"),
                     "city": r.get("city"),
@@ -72,34 +77,29 @@ def search_images_by_description(
 
 @mcp.tool(annotations=READ_ONLY)
 def search_images_by_image(
-    path: str, top_k: int = 5, page: int = 1, page_size: int = 10, min_score: Optional[float] = None
+    path: Annotated[str, Field(description="Photo to compare with")],
+    top_k: TopK = 5,
+    page: Page = 1,
+    page_size: Annotated[int, Field(description="Results per page, 1-20")] = 10,
+    min_score: MinScore = None,
 ):
-    """
-    Finds visually similar indexed images to a reference image.
-    Args:
-    - path (str, required): Query image path.
-    - top_k (int, optional): Total top candidates, max 25 (default: 5).
-    - page (int, optional): Page number (default: 1).
-    - page_size (int, optional): Items per page, 1-20 (default: 10).
-    - min_score (float, optional): Minimum cosine similarity score threshold (0.0 to 1.0).
-    Returns: Dict with 'results' list, 'reference_image', 'total_found', 'has_more'.
-    """
+    """Find indexed photos that look like a given one, best match first."""
     try:
         top_k = max(1, min(int(top_k), 25))
         page = max(1, int(page))
         page_size = max(1, min(int(page_size), 20))
 
-        res = _image_utils().search_by_image(str(safe_path(path)), top_k=top_k, min_score=min_score)
+        res = _image_utils().search_by_image(str(safe_path(path, reading=True)), top_k=top_k, min_score=min_score)
         total_found = len(res)
         total_pages = max(1, (total_found + page_size - 1) // page_size)
         start_idx = (page - 1) * page_size
         paged_results = res[start_idx : start_idx + page_size]
 
         return {
-            "reference_image": path,
+            "reference_image": shown(path),
             "results": [
                 {
-                    "path": str(r["path"]),
+                    "path": shown(r["path"]),
                     "similarity": r.get("similarity"),
                     "resolution": r.get("resolution"),
                     "city": r.get("city"),
@@ -119,30 +119,17 @@ def search_images_by_image(
 
 @mcp.tool(annotations=READ_ONLY)
 def search_images_by_metadata(
-    make: Optional[str] = None,
-    model: Optional[str] = None,
-    country: Optional[str] = None,
-    city: Optional[str] = None,
-    min_width: Optional[int] = None,
-    min_height: Optional[int] = None,
-    has_gps: Optional[bool] = None,
-    page: int = 1,
-    page_size: int = 10,
+    make: CameraMake = None,
+    model: CameraModel = None,
+    country: Country = None,
+    city: City = None,
+    min_width: MinWidth = None,
+    min_height: MinHeight = None,
+    has_gps: HasGps = None,
+    page: Page = 1,
+    page_size: Annotated[int, Field(description="Results per page, 1-50")] = 10,
 ):
-    """
-    Searches indexed images by EXIF/metadata filters with pagination.
-    Args (all optional):
-    - make (str): Camera make.
-    - model (str): Camera model.
-    - country (str): Location country.
-    - city (str): Location city.
-    - min_width (int): Min image width.
-    - min_height (int): Min image height.
-    - has_gps (bool): Has GPS data.
-    - page (int): Page number (default: 1).
-    - page_size (int): Max results per page, 1-50 (default: 10).
-    Returns: Dict with 'results', 'page', 'page_size', 'count', 'has_more'.
-    """
+    """Find indexed photos by camera, place or size. Photos must match everything you set."""
     try:
         page = max(1, int(page))
         page_size = max(1, min(int(page_size), 50))
@@ -158,7 +145,7 @@ def search_images_by_metadata(
             page_size=page_size,
         )
         return {
-            "results": [str(p["path"]) for p in res],
+            "results": [shown(p["path"]) for p in res],
             "page": page,
             "page_size": page_size,
             "count": len(res),
@@ -170,31 +157,17 @@ def search_images_by_metadata(
 
 @mcp.tool(annotations=DESTRUCTIVE)
 def export_images_metadata_csv(
-    output_path: str,
-    make: Optional[str] = None,
-    model: Optional[str] = None,
-    country: Optional[str] = None,
-    city: Optional[str] = None,
-    min_width: Optional[int] = None,
-    min_height: Optional[int] = None,
-    has_gps: Optional[bool] = None,
-    limit: Optional[int] = None,
+    output_path: Annotated[str, Field(description="Where to save it, ending in .csv")],
+    make: CameraMake = None,
+    model: CameraModel = None,
+    country: Country = None,
+    city: City = None,
+    min_width: MinWidth = None,
+    min_height: MinHeight = None,
+    has_gps: HasGps = None,
+    limit: Annotated[Optional[int], Field(description="Most rows to export; leave out for all")] = None,
 ):
-    """
-    Exports indexed image EXIF/GPS metadata to a CSV file, with optional filters.
-    Streams in chunks with an atomic write, so the full table can be exported safely.
-    Args:
-    - output_path (str, required): Destination CSV path (must be inside an allowed path).
-    - make (str, optional): Filter by camera make (substring, case-insensitive).
-    - model (str, optional): Filter by camera model.
-    - country (str, optional): Filter by location country.
-    - city (str, optional): Filter by location city.
-    - min_width (int, optional): Min image width.
-    - min_height (int, optional): Min image height.
-    - has_gps (bool, optional): Only images with GPS (True) or without GPS (False).
-    - limit (int, optional): Max rows to export. Omit or null for all matching rows.
-    Returns: Dict with 'success', 'path', 'row_count'.
-    """
+    """Save the camera, date, size and location details of indexed photos as a CSV file. Can be limited to photos that match everything you set."""
     try:
         dest = safe_path(output_path)
         if dest.suffix.lower() != ".csv":
@@ -203,7 +176,7 @@ def export_images_metadata_csv(
             limit = int(limit)
             if limit <= 0:
                 return {"error": "limit must be a positive integer or omitted"}
-        return export_images_metadata_to_path(
+        result = export_images_metadata_to_path(
             str(dest),
             make=make,
             model=model,
@@ -214,34 +187,42 @@ def export_images_metadata_csv(
             has_gps=has_gps,
             limit=limit,
         )
+        return {**result, "path": shown(dest)} if result.get("success") else result
     except Exception as e:
         return {"error": str(e)}
 
 
 @mcp.tool(annotations=READ_ONLY)
-def inspect_image(path: str, question: str = "") -> Dict[str, Any]:
+def get_media_info(path: str) -> Dict[str, Any]:
     """
-    Visually inspects and describes an image file on disk.
-    Extracts dimensions, format, color space, camera EXIF metadata, GPS location,
-    dominant color palette, and local SigLIP zero-shot semantic tags.
-    Allows text-only LLMs to perceive and accurately describe image contents without raw pixels.
-    Args:
-    - path (str, required): Path to the image file.
-    - question (str, optional): Specific question or detail to ask the vision model about
-      this image (e.g. "what does the sign say?", "is there a person wearing red?").
-      When empty, a general detailed description is returned.
-    Returns: Dict with structured visual properties, camera telemetry, geolocation,
-      semantic tags, vision_description (vision-model text or null when unavailable),
-      and vision_status (always present: "ok" or an explicit reason such as
-      "disabled: ...", "not_configured: ...", "no_key: ...", "query_failed: ...").
-      If vision_status is not "ok", treat vision_description as missing and say so.
+    Get the details of a photo, video or sound file: format, size, date, camera and location,
+    plus length, resolution, frame rate and codecs. Leaves out what the file doesn't say.
+    Does not look at the content, so it can't say what a photo or video shows.
     """
     try:
-        file_path = safe_path(path)
+        file_path = safe_path(path, reading=True)
+        if not file_path.is_file():
+            return {"error": f"'{file_path.name}' is not a valid file"}
+        return get_media_details(file_path)
+    except Exception as e:
+        return {"error": f"Failed to read media details: {str(e)}"}
+
+
+@mcp.tool(annotations=READ_ONLY)
+def inspect_image(
+    path: str,
+    question: Annotated[str, Field(description="What to find out, e.g. 'what does the sign say?'. Leave out for a general description")] = "",
+) -> Dict[str, Any]:
+    """
+    Look at a photo and describe it, with its colours, likely subjects, camera and location.
+    'vision_description' has the description. If 'vision_status' isn't "ok", there is none:
+    tell the user the reason it gives.
+    """
+    try:
+        file_path = safe_path(path, reading=True)
         if not file_path.is_file():
             return {"error": f"'{file_path.name}' is not a valid file"}
 
-        from PIL import Image
         from math import gcd
         with Image.open(file_path) as img:
             w, h = img.size
@@ -277,27 +258,7 @@ def inspect_image(path: str, question: str = "") -> Dict[str, Any]:
                         c_name = "Mixed / Vibrant"
                     dominant_colors.append(f"{c_name} (~{pct}%)")
 
-            # EXIF metadata
-            from utils import exif_utils
-            raw_exif = exif_utils.get_exif_data(file_path)
-            exif_summary = {}
-            if raw_exif:
-                camera_meta = exif_utils.get_camera_metadata(raw_exif)
-                for k, v in camera_meta.items():
-                    if v:
-                        exif_summary[k] = v
-
-                gps_meta = exif_utils.get_gps_info(raw_exif)
-                if gps_meta and "latitude" in gps_meta and "longitude" in gps_meta:
-                    exif_summary["gps"] = {
-                        "latitude": gps_meta.get("latitude"),
-                        "longitude": gps_meta.get("longitude"),
-                    }
-                    geo = exif_utils.reverse_geocode(gps_meta["latitude"], gps_meta["longitude"])
-                    if geo:
-                        exif_summary["location_display_name"] = geo.get("display_name")
-                        exif_summary["country"] = geo.get("country")
-                        exif_summary["city"] = geo.get("city")
+            exif_summary = photo_metadata(file_path)
 
             # SigLIP Semantic Perception
             candidate_tags = [
@@ -360,7 +321,7 @@ def inspect_image(path: str, question: str = "") -> Dict[str, Any]:
             visual_sum += f" Vision model note: {vision_status}"
 
         return {
-            "path": str(file_path),
+            "path": shown(file_path),
             "filename": file_path.name,
             "format": fmt,
             "dimensions": f"{w}x{h}",

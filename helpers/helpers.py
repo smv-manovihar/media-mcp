@@ -35,6 +35,7 @@ def sha256_file(fp: str, chunk: int = 1 << 20) -> Optional[str]:
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".gif"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".wmv"}
 
 
 def _compiled_filter(config) -> Any:

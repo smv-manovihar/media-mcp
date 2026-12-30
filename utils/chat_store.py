@@ -1,6 +1,6 @@
 import uuid
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional
 from utils import database
 
@@ -28,23 +28,17 @@ def create_session(title: Optional[str] = None) -> str:
 
 
 def prune_empty_sessions(exclude_id: Optional[str] = None):
-    """Remove any orphaned sessions that contain no messages, preserving the active session if specified."""
+    """Remove chats without messages, except recent ones, which can be open in another tab."""
+    a_day_ago = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     with database.db.cursor() as cur:
-        if exclude_id:
-            cur.execute(
-                """
-                DELETE FROM chat_sessions
-                WHERE id != ? AND id NOT IN (SELECT DISTINCT session_id FROM chat_messages)
-                """,
-                (exclude_id,),
-            )
-        else:
-            cur.execute(
-                """
-                DELETE FROM chat_sessions
-                WHERE id NOT IN (SELECT DISTINCT session_id FROM chat_messages)
-                """
-            )
+        cur.execute(
+            """
+            DELETE FROM chat_sessions
+            WHERE id IS NOT ? AND created_at < ?
+              AND id NOT IN (SELECT session_id FROM chat_messages)
+            """,
+            (exclude_id, a_day_ago),
+        )
 
 
 def list_sessions(include_empty: bool = False, active_session_id: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -194,6 +188,9 @@ def get_session_messages(session_id: str) -> List[Dict[str, Any]]:
                 rows = cur.fetchall()
                 schema_version = 1
 
+        cur.execute("SELECT id FROM chat_messages WHERE session_id = ? AND failed = '1'", (session_id,))
+        failed_ids = {row[0] for row in cur.fetchall()}
+
     messages = []
     for r in rows:
         if schema_version == 3:
@@ -243,6 +240,7 @@ def get_session_messages(session_id: str) -> List[Dict[str, Any]]:
             "model": model or "",
             "token_usage": token_usage,
             "timestamp": timestamp,
+            "failed": msg_id in failed_ids,
         }
         messages.append(msg_dict)
 
@@ -367,7 +365,7 @@ def add_message(
 
         # If this is a user message and session has default title, auto-generate a meaningful title
         if role == "user":
-            cur.execute("SELECT title FROM chat_sessions WHERE id = ?", (session_id,))
+            cur.execute("SELECT title FROM chat_sessions WHERE id = ? AND named_by IS NULL", (session_id,))
             res = cur.fetchone()
             if res and res[0] in ("New Chat", "Default Chat"):
                 clean_text = content.strip().replace("\n", " ")
@@ -385,15 +383,58 @@ def add_message(
     return msg_id
 
 
-def update_session_title(session_id: str, new_title: str):
-    """Rename a chat session."""
-    now = _now_iso()
-    title = (new_title or "Untitled Chat").strip()
+def mark_failed(message_id: str) -> None:
+    """Note that this answer is an error, so that it can be retried."""
+    with database.db.cursor() as cur:
+        cur.execute("UPDATE chat_messages SET failed = '1' WHERE id = ?", (message_id,))
+
+
+def delete_message(message_id: str) -> None:
+    with database.db.cursor() as cur:
+        cur.execute("DELETE FROM chat_messages WHERE id = ?", (message_id,))
+
+
+def attached_paths() -> List[str]:
+    """Every file attached to a message in any chat."""
+    with database.db.cursor() as cur:
+        cur.execute("SELECT file_path FROM chat_messages WHERE file_path IS NOT NULL")
+        saved = [row[0] for row in cur.fetchall()]
+    paths = []
+    for value in saved:
+        try:
+            value = json.loads(value)
+        except ValueError:
+            pass  # A single path is saved as plain text.
+        paths.extend(value if isinstance(value, list) else [str(value)])
+    return paths
+
+
+def rename_session(session_id: str, name: str) -> None:
+    """Give a chat the name that the user typed, which is then kept."""
     with database.db.cursor() as cur:
         cur.execute(
-            "UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ?",
-            (title, now, session_id),
+            "UPDATE chat_sessions SET title = ?, named_by = 'user' WHERE id = ?",
+            (name, session_id),
         )
+
+
+def set_ai_name(session_id: str, name: str, instead_of: Optional[str] = None) -> None:
+    """
+    Save a name the model gave, unless the user typed one in the meantime.
+    `instead_of` is the name that the user asked to replace, whoever gave it.
+    """
+    with database.db.cursor() as cur:
+        cur.execute(
+            "UPDATE chat_sessions SET title = ?, named_by = 'ai' WHERE id = ? AND (named_by IS NULL OR title = ?)",
+            (name, session_id, instead_of),
+        )
+
+
+def is_named(session_id: str) -> bool:
+    """Whether the model or the user has named this chat."""
+    with database.db.cursor() as cur:
+        cur.execute("SELECT 1 FROM chat_sessions WHERE id = ? AND named_by IS NOT NULL", (session_id,))
+        return cur.fetchone() is not None
 
 
 def delete_session(session_id: str):
@@ -402,11 +443,4 @@ def delete_session(session_id: str):
         cur.execute("DELETE FROM chat_messages WHERE session_id = ?", (session_id,))
         cur.execute("DELETE FROM chat_sessions WHERE id = ?", (session_id,))
 
-
-def ensure_active_session() -> Optional[str]:
-    """Returns the latest active session ID if one exists, otherwise None."""
-    sessions = list_sessions()
-    if sessions:
-        return sessions[0]["id"]
-    return None
 

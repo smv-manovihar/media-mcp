@@ -189,6 +189,25 @@ def _initialize_schema():
                 except Exception:
                     pass
 
+        # --- Migration: failed ('1' when the model gave an error instead of an answer) ---
+        try:
+            cur.execute("SELECT failed FROM chat_messages LIMIT 1")
+        except sqlite3.OperationalError:
+            cur.execute("ALTER TABLE chat_messages ADD COLUMN failed TEXT")
+            # Errors saved before this column existed.
+            cur.execute(
+                """
+                UPDATE chat_messages SET failed = '1' WHERE role = 'assistant' AND (
+                    content LIKE 'Model request failed (%' OR content LIKE 'Rate limit exceeded. Please%'
+                )"""
+            )
+
+        # --- Migration: named_by ('ai' or 'user'; nothing while it is just the first words) ---
+        try:
+            cur.execute("SELECT named_by FROM chat_sessions LIMIT 1")
+        except sqlite3.OperationalError:
+            cur.execute("ALTER TABLE chat_sessions ADD COLUMN named_by TEXT")
+
         # --- Migration: file_mtime for fast stat-based change detection ---
         # Lets incremental scans skip re-hashing large unchanged files (e.g. videos).
         try:

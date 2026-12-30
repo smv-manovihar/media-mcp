@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config.mcp_servers import (
     McpConfigError,
     add_servers,
+    edit_server,
     load_servers,
     parse_servers_json,
     remove_server,
@@ -50,6 +51,39 @@ class ServerSettingsTest(unittest.TestCase):
         self.assertEqual([saved[s.id] for s in added], added)
         self.assertEqual(added[0].id, "my_notes")
         self.assertTrue(saved["old"].sse)
+
+    def test_the_name_is_kept_as_it_was_written(self):
+        add_servers(parse_servers_json('{"  My Notes (v2) ": {"command": "npx"}}'), self.path)
+        saved = self.by_id()["my_notes_v2"]
+        self.assertEqual(saved.label, "My Notes (v2)")
+        update_server("my_notes_v2", self.path, enabled=False)
+        self.assertEqual(list(json.loads(self.path.read_text())["mcpServers"]), ["My Notes (v2)"])
+        with self.assertRaises(McpConfigError):
+            add_servers(parse_servers_json('{"my notes v2": {"command": "npx"}}'), self.path)
+        remove_server("my_notes_v2", self.path)
+        self.assertNotIn("my_notes_v2", self.by_id())
+
+    def test_a_description_is_kept_short_and_on_one_line(self):
+        text = json.dumps({"a": {"command": "x", "description": " my\nwork   calendar " + "z" * 500}})
+        add_servers(parse_servers_json(text), self.path)
+        saved = self.by_id()["a"].description
+        self.assertTrue(saved.startswith("my work calendar z"))
+        self.assertEqual(len(saved), 150)
+
+    def test_editing_keeps_everything_else(self):
+        add_servers(parse_servers_json(
+            '{"remote_mcp": {"url": "https://example.com/mcp", "headers": {"A": "b"}}, "other": {"command": "x"}}'
+        ), self.path)
+        update_server("remote_mcp", self.path, enabled=False, disabled_tools=["t"])
+        edit_server("remote_mcp", "Remote MCP", "For testing", self.path)
+        saved = self.by_id()["remote_mcp"]
+        self.assertEqual((saved.label, saved.description), ("Remote MCP", "For testing"))
+        self.assertEqual((saved.headers, saved.enabled, saved.disabled_tools), ({"A": "b"}, False, ["t"]))
+        for name in ("Other", "files", "  ", "!!"):
+            with self.subTest(name), self.assertRaises(McpConfigError):
+                edit_server("remote_mcp", name, "", self.path)
+        edit_server("remote_mcp", "Calendar", "", self.path)
+        self.assertEqual(list(self.by_id())[-2:], ["calendar", "other"])
 
     def test_removing_a_server(self):
         add_servers(parse_servers_json('{"a": {"url": "http://localhost:1/mcp"}}'), self.path)

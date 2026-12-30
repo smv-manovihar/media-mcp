@@ -331,7 +331,7 @@ class UniversalParser:
             f"- Format: {fmt}\n"
             f"- Color Mode: {mode}\n"
             f"- Size: {file_path.stat().st_size:,} bytes\n"
-            f"Use 'inspect_image' tool for detailed visual and EXIF analysis."
+            f"Use 'get_media_info' for camera, date and location details."
         )
 
         return {
@@ -349,6 +349,7 @@ class UniversalParser:
             f"[Media File: {file_path.name}]\n"
             f"- Type: {suffix[1:].upper()}\n"
             f"- File Size: {file_path.stat().st_size:,} bytes\n"
+            f"Use 'get_media_info' for length, resolution, camera, date and location.\n"
             f"Media file can be rendered directly in the chat window."
         )
         return {

@@ -1,11 +1,16 @@
 import streamlit as st
 from components.sidebar import manage_sidebar
-from components.chat import display_greeting, display_chat_history, handle_user_input, sync_chat_session_url
+from components.chat import display_greeting, display_chat_history, handle_user_input, choose_chat
+from components.chat_scroll import follow_chat, hide_page
 from client.agent import config_fingerprint, get_hub, init_agent
 from config.mcp_servers import McpConfigError, load_servers
+from config.provider_setup import missing_setup
+from components.other_devices import block_other_devices
+from components.setup_guide import render_setup_guide
 from config.settings import load_config
 
 st.set_page_config(page_title="MediaMCP", page_icon="📁", layout="wide")
+block_other_devices()
 
 # Spacious layout width while preserving Streamlit's default chat input positioning
 st.markdown(
@@ -17,6 +22,9 @@ st.markdown(
         max-width: min(1200px, 94vw) !important;
         margin-left: auto !important;
         margin-right: auto !important;
+    }
+    [data-testid="stBottomBlockContainer"] {
+        padding-bottom: 1rem !important;
     }
 
     /* Clean Sidebar Layout with optional Pinned Bottom Action */
@@ -53,6 +61,35 @@ st.markdown(
         margin-top: 0 !important;
         margin-bottom: 0.2rem !important;
         line-height: 1.4 !important;
+    }
+    /* Streamlit makes up for this margin with a negative one, which is replaced above */
+    [data-testid="stSidebar"] [data-testid="stCaptionContainer"] > :last-child {
+        margin-bottom: 0 !important;
+    }
+    /* Settings pages: keep fields and their notes together */
+    [data-testid="stSidebar"] [data-testid="stExpanderDetails"] [data-testid="stVerticalBlock"] {
+        gap: 0.6rem !important;
+    }
+    [data-testid="stSidebar"] hr {
+        margin: 0.4rem 0 !important;
+    }
+    [data-testid="stSidebar"] [class*="st-key-model_row_"] {
+        flex-wrap: nowrap !important;
+    }
+    /* Tools page: one compact card for each server */
+    [data-testid="stSidebar"] [class*="st-key-mcp_server_"] {
+        gap: 0.5rem !important;
+    }
+    [data-testid="stSidebar"] [class*="st-key-mcp_head_"] {
+        flex-wrap: nowrap !important;
+        gap: 0.5rem !important;
+    }
+    [data-testid="stSidebar"] [class*="st-key-mcp_head_"] button {
+        min-height: 1.5rem !important;
+        opacity: 0.7;
+    }
+    [data-testid="stSidebar"] [class*="st-key-mcp_head_"] button:hover {
+        opacity: 1;
     }
     /* Settings views only (AI Config / Paths & Rules, detected via their
        Back buttons): looser Back -> subheader -> expander rhythm.
@@ -103,6 +140,123 @@ st.markdown(
         width: 100% !important;
     }
 
+    .st-key-chat_scroll, [data-testid="stLayoutWrapper"]:has(> .st-key-chat_scroll) { display: none; }
+
+    /* --- Chat: what the assistant is doing, and links to files --- */
+    @keyframes mediamcp-spin { to { transform: rotate(360deg); } }
+    .mediamcp-status {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        opacity: 0.75;
+        font-size: 0.9rem;
+        padding: 0.25rem 0;
+        margin-bottom: 1rem;  /* Like a paragraph, so it lines up with the avatar. */
+    }
+    .mediamcp-spinner {
+        width: 14px;
+        height: 14px;
+        border: 2px solid rgba(128, 128, 128, 0.3);
+        border-top-color: currentColor;
+        border-radius: 50%;
+        animation: mediamcp-spin 0.8s linear infinite;
+        flex-shrink: 0;
+    }
+    /* Attached files: a card for one, rows in a shared frame for several */
+    [class*="st-key-file_card_"], [class*="st-key-file_row_"] { --file-color: #8b949e; flex-wrap: nowrap !important; }
+    [class*="st-key-file_"][class*="_image_"] { --file-color: #39c5cf; }
+    [class*="st-key-file_"][class*="_video_"] { --file-color: #7c8cff; }
+    [class*="st-key-file_"][class*="_slides_"] { --file-color: #f0883e; }
+    [class*="st-key-file_"][class*="_table_"] { --file-color: #3fb950; }
+    [class*="st-key-file_"][class*="_pdf_"] { --file-color: #f85149; }
+    [class*="st-key-file_"][class*="_code_"] { --file-color: #a371f7; }
+    [class*="st-key-file_"][class*="_audio_"] { --file-color: #db61a2; }
+    [class*="st-key-file_"][class*="_text_"] { --file-color: #4da3ff; }
+    [class*="st-key-file_card_"], [class*="st-key-file_row_"] {
+        align-items: stretch !important;
+        border-radius: 10px;
+        overflow: hidden;
+    }
+    [class*="st-key-file_card_"] {
+        border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+        background: color-mix(in srgb, currentColor 4%, transparent);
+    }
+    [class*="st-key-file_"] [class*="st-key-open_"] { flex: 1 1 auto !important; min-width: 0 !important; }
+    [class*="st-key-file_"] [class*="st-key-show_"] { flex: none !important; width: auto !important; height: auto !important; }
+    [class*="st-key-file_"] button {
+        border-radius: 0 !important;
+        padding: 0.5rem !important;
+        color: inherit !important;
+    }
+    [class*="st-key-file_"] button:hover:not(:disabled) {
+        background: color-mix(in srgb, currentColor 9%, transparent) !important;
+    }
+    [class*="st-key-file_"] [class*="st-key-open_"] button {
+        justify-content: flex-start !important;
+        text-align: left !important;
+        width: 100% !important;
+    }
+    [class*="st-key-file_"] [class*="st-key-open_"] button > div,
+    [class*="st-key-file_"] [class*="st-key-open_"] button > div > span {
+        display: flex !important;
+        align-items: center !important;
+        justify-content: flex-start !important;
+        gap: 0.7rem !important;
+        width: 100%;
+        min-width: 0;
+    }
+    [class*="st-key-file_"] [class*="st-key-open_"] button > div > span > span:first-child {
+        flex: none;
+        width: 2.4rem;  /* Otherwise only as wide as a normal icon, and the tile sticks out. */
+        height: 2.4rem;
+        margin: 0;
+    }
+    [class*="st-key-file_"] [class*="st-key-open_"] [data-testid="stIconMaterial"] {
+        display: grid !important;
+        place-items: center;
+        width: 2.4rem !important;
+        height: 2.4rem !important;
+        margin: 0 !important;
+        border-radius: 8px;
+        font-size: 1.35rem !important;
+        color: var(--file-color) !important;
+        background: color-mix(in srgb, var(--file-color) 16%, transparent);
+    }
+    [class*="st-key-file_"] [class*="st-key-open_"] [data-testid="stMarkdownContainer"] { flex: 1; min-width: 0; }
+    [class*="st-key-file_"] [class*="st-key-open_"] p { font-size: 0.8rem !important; line-height: 1.4; }
+    [class*="st-key-file_"] [class*="st-key-open_"] p strong {
+        display: block;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 0.95rem;
+        font-weight: 500;
+    }
+    /* The folder button is the right end of the card, as high as the rest */
+    [class*="st-key-file_"] [class*="st-key-show_"] { display: flex; }
+    [class*="st-key-file_"] [class*="st-key-show_"] div:has(button),
+    [class*="st-key-file_"] [class*="st-key-show_"] span:has(button) { height: 100% !important; }
+    [class*="st-key-file_"] [class*="st-key-show_"] button {
+        height: 100% !important;
+        width: 3rem !important;
+        border-left: 1px solid color-mix(in srgb, currentColor 14%, transparent) !important;
+    }
+    [class*="st-key-file_"] [class*="st-key-show_"] [data-testid="stIconMaterial"] { opacity: 0.7; }
+    [class*="st-key-file_"] [class*="st-key-show_"] button:hover [data-testid="stIconMaterial"] { opacity: 1; }
+    /* The preview of a photo or video: never higher than the page */
+    [class*="st-key-preview_"] :is(img, video) { max-height: 65vh; object-fit: contain; }
+    [class*="st-key-files_"] [data-testid="stExpanderDetails"] { padding: 0.35rem !important; }
+    [class*="st-key-files_"] [data-testid="stExpanderDetails"] [data-testid="stVerticalBlock"] { gap: 0.1rem !important; }
+
+    a.mediamcp-file-link {
+        color: #4da3ff !important;
+        text-decoration: underline !important;
+        text-underline-offset: 3px;
+    }
+    a.mediamcp-file-link:hover {
+        color: #82c0ff !important;
+    }
+
     /* --- Sidebar toolbars: stay usable when sidebar is dragged narrow --- */
     .st-key-sidebar_header_toolbar div[data-testid="stHorizontalBlock"] {
         flex-wrap: wrap !important;
@@ -129,252 +283,9 @@ st.markdown(
         white-space: nowrap !important;
         overflow: hidden !important;
     }
-    /* New-chat row: chat button flexes, cleanup button keeps a fixed tap target */
-    .st-key-sidebar_newchat_toolbar div[data-testid="stHorizontalBlock"] {
-        flex-wrap: nowrap !important;
-        gap: 0.4rem !important;
-        align-items: center !important;
-        width: 100% !important;
-        max-width: 100% !important;
-        overflow: visible !important;
-        padding-right: 2px !important;
-        box-sizing: border-box !important;
-    }
-    .st-key-sidebar_newchat_toolbar div[data-testid="stHorizontalBlock"] > div:first-child {
-        flex: 1 1 auto !important;
-        min-width: 0 !important;
-        overflow: hidden !important;
-    }
-    .st-key-sidebar_newchat_toolbar div[data-testid="stHorizontalBlock"] > div:last-child {
-        flex: 0 0 2.4rem !important;
-        min-width: 2.4rem !important;
-        width: 2.4rem !important;
-        max-width: 2.4rem !important;
-        overflow: visible !important;
-        box-sizing: border-box !important;
-    }
-    /* NOTE: Streamlit nests <button> inside div.stButton inside the keyed
-       container, so descendant (space) selectors are required — "> button"
-       never matches. */
-    .st-key-sidebar_newchat_toolbar .st-key-sidebar_btn_dedup_uploads {
-        overflow: visible !important;
-        width: 100% !important;
-        box-sizing: border-box !important;
-    }
-    .st-key-sidebar_newchat_toolbar .st-key-sidebar_btn_dedup_uploads div[data-testid="stButton"] {
-        width: 100% !important;
-    }
-    .st-key-sidebar_newchat_toolbar .st-key-sidebar_btn_dedup_uploads button {
-        width: 100% !important;
-        max-width: 100% !important;
-        min-width: 0 !important;
-        min-height: 2.35rem !important;
-        height: 2.35rem !important;
-        padding: 0 !important;
-        margin: 0 !important;
-        display: inline-flex !important;
-        align-items: center !important;
-        justify-content: center !important;
-        overflow: visible !important;
-        box-sizing: border-box !important;
-        line-height: 1.5 !important;
-        font-size: 1rem !important;
-    }
-    .st-key-sidebar_newchat_toolbar .st-key-sidebar_btn_dedup_uploads button div[data-testid="stMarkdownContainer"],
-    .st-key-sidebar_newchat_toolbar .st-key-sidebar_btn_dedup_uploads button div[data-testid="stMarkdownContainer"] p {
-        overflow: visible !important;
-        line-height: 1.5 !important;
-        margin: 0 !important;
-        padding: 0 !important;
-    }
-
-    /* --- Chat Session List & Delete Button Styling --- */
-
-    /* Tightly align columns in session list row; never wrap or clip delete btn */
-    [data-testid="stSidebar"] div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-session_del_"]) {
-        gap: 0.25rem !important;
-        flex-wrap: nowrap !important;
-        align-items: center !important;
-        margin-bottom: 0.2rem !important;
-        border-radius: 8px !important;
-        width: 100% !important;
-        max-width: 100% !important;
-        overflow: visible !important;
-        padding-right: 2px !important;
-        box-sizing: border-box !important;
-    }
-    /* Link column flexes + truncates; delete column keeps a fixed tap target */
-    [data-testid="stSidebar"] div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-session_del_"]) > div:first-child {
-        flex: 1 1 auto !important;
-        min-width: 0 !important;
-        overflow: hidden !important;
-    }
-    [data-testid="stSidebar"] div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-session_del_"]) > div:last-child {
-        flex: 0 0 2.4rem !important;
-        min-width: 2.4rem !important;
-        width: 2.4rem !important;
-        max-width: 2.4rem !important;
-        overflow: visible !important;
-        box-sizing: border-box !important;
-    }
-
-    /* Left-align chat session buttons with clean text truncation */
-    [data-testid="stSidebar"] div[class*="st-key-session_link_"] button {
-        justify-content: flex-start !important;
-        text-align: left !important;
-        min-height: 2.35rem !important;
-        height: 2.35rem !important;
-        padding: 0 0.65rem !important;
-        border-radius: 8px !important;
-        font-size: 0.85rem !important;
-        white-space: nowrap !important;
-        overflow: hidden !important;
-        text-overflow: ellipsis !important;
-        border: 1px solid transparent !important;
-        transition: all 0.15s ease !important;
-        width: 100% !important;
-    }
-
-    [data-testid="stSidebar"] div[class*="st-key-session_link_"] button div[data-testid="stMarkdownContainer"] {
-        overflow: hidden !important;
-        text-overflow: ellipsis !important;
-        white-space: nowrap !important;
-        width: 100% !important;
-        text-align: left !important;
-    }
-
-    [data-testid="stSidebar"] div[class*="st-key-session_link_"] button div[data-testid="stMarkdownContainer"] p {
-        overflow: hidden !important;
-        text-overflow: ellipsis !important;
-        white-space: nowrap !important;
-        text-align: left !important;
-        margin: 0 !important;
-        font-size: 0.85rem !important;
-    }
-
-    /* Active chat session styling */
-    [data-testid="stSidebar"] div[class*="st-key-session_link_"] button[data-testid="baseButton-primary"] {
-        justify-content: flex-start !important;
-        font-weight: 500 !important;
-    }
-
-    /* Inactive chat session — a proper list item, not plain text.
-       Secondary type guarantees a border from Streamlit defaults;
-       this reinforces it so it stays visible in light + dark themes. */
-    [data-testid="stSidebar"] div[class*="st-key-session_link_"] button[data-testid="baseButton-secondary"] {
-        background: light-dark(rgba(0, 0, 0, 0.03), rgba(255, 255, 255, 0.03)) !important;
-        border: 1px solid light-dark(rgba(0, 0, 0, 0.18), rgba(255, 255, 255, 0.14)) !important;
-        font-weight: 400 !important;
-        cursor: pointer !important;
-    }
-
-    [data-testid="stSidebar"] div[class*="st-key-session_link_"] button[data-testid="baseButton-secondary"]:hover {
-        background: light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.08)) !important;
-        border-color: light-dark(rgba(0, 0, 0, 0.28), rgba(255, 255, 255, 0.22)) !important;
-    }
-
-    [data-testid="stSidebar"] div[class*="st-key-session_link_"] button[data-testid="baseButton-secondary"]:active {
-        background: light-dark(rgba(0, 0, 0, 0.09), rgba(255, 255, 255, 0.10)) !important;
-        border-color: light-dark(rgba(0, 0, 0, 0.32), rgba(255, 255, 255, 0.26)) !important;
-    }
-
-    /* Hovering anywhere on the row (incl. delete btn) highlights the item */
-    [data-testid="stSidebar"] div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-session_del_"]):hover div[class*="st-key-session_link_"] button[data-testid="baseButton-secondary"] {
-        background: light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.08)) !important;
-        border-color: light-dark(rgba(0, 0, 0, 0.28), rgba(255, 255, 255, 0.22)) !important;
-    }
-
-    [data-testid="stSidebar"] div[class*="st-key-session_link_"] button:focus-visible {
-        outline: 2px solid rgba(147, 197, 253, 0.6) !important;
-        outline-offset: 1px !important;
-    }
-
-    /* Sleek Session Delete Button — overflow visible so emoji never clips */
-    [data-testid="stSidebar"] div[class*="st-key-session_del_"] {
-        display: flex !important;
-        justify-content: center !important;
-        align-items: center !important;
-        overflow: visible !important;
-        width: 100% !important;
-        box-sizing: border-box !important;
-    }
-
-    [data-testid="stSidebar"] div[class*="st-key-session_del_"] div[data-testid="stButton"] {
-        width: 100% !important;
-    }
-
-    [data-testid="stSidebar"] div[class*="st-key-session_del_"] button {
-        min-height: 2.35rem !important;
-        height: 2.35rem !important;
-        width: 100% !important;
-        min-width: 0 !important;
-        max-width: 100% !important;
-        padding: 0 !important;
-        margin: 0 !important;
-        display: inline-flex !important;
-        align-items: center !important;
-        justify-content: center !important;
-        overflow: visible !important;
-        box-sizing: border-box !important;
-        line-height: 1.5 !important;
-        border-radius: 8px !important;
-        background: rgba(255, 255, 255, 0.06) !important;
-        border: 1px solid rgba(255, 255, 255, 0.14) !important;
-        opacity: 0.85;
-        transition: background 0.2s ease, border-color 0.2s ease, opacity 0.2s ease !important;
-        cursor: pointer !important;
-        transform: none !important;
-    }
-
-    [data-testid="stSidebar"] div[class*="st-key-session_del_"] button div[data-testid="stMarkdownContainer"] {
-        display: inline-flex !important;
-        align-items: center !important;
-        justify-content: center !important;
-        overflow: visible !important;
-        line-height: 1.5 !important;
-    }
-
-    [data-testid="stSidebar"] div[class*="st-key-session_del_"] button p {
-        margin: 0 !important;
-        padding: 0 !important;
-        font-size: 1rem !important;
-        line-height: 1.5 !important;
-        overflow: visible !important;
-        filter: none;
-        transition: filter 0.2s ease !important;
-    }
-
-    /* Gently highlight delete button when its row is hovered */
-    [data-testid="stSidebar"] div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-session_del_"]):hover div[class*="st-key-session_del_"] button {
-        opacity: 1;
-        background: rgba(255, 255, 255, 0.10) !important;
-        border-color: rgba(255, 255, 255, 0.22) !important;
-    }
-
-    /* Delete Button Hover & Active States (no scale — scale pushed the
-       right-edge button outside the sidebar and got clipped) */
-    [data-testid="stSidebar"] div[class*="st-key-session_del_"] button:hover {
-        opacity: 1 !important;
-        background: rgba(239, 68, 68, 0.18) !important;
-        border: 1px solid rgba(239, 68, 68, 0.45) !important;
-        box-shadow: 0 0 10px rgba(239, 68, 68, 0.25) !important;
-        transform: none !important;
-    }
-
-    [data-testid="stSidebar"] div[class*="st-key-session_del_"] button:hover p {
-        filter: none !important;
-        transform: none !important;
-    }
-
-    [data-testid="stSidebar"] div[class*="st-key-session_del_"] button:active {
-        transform: none !important;
-        background: rgba(239, 68, 68, 0.35) !important;
-    }
-
-    /* Path/pattern remove buttons (allowed, media pending, exclusion pending) */
+    /* Path/pattern remove buttons (allowed, media pending) */
     [data-testid="stSidebar"] div[class*="st-key-del_allowed_"] button,
-    [data-testid="stSidebar"] div[class*="st-key-del_media_temp_"] button,
-    [data-testid="stSidebar"] div[class*="st-key-del_excl_temp_"] button {
+    [data-testid="stSidebar"] div[class*="st-key-del_media_temp_"] button {
         min-height: 1.85rem !important;
         height: 1.85rem !important;
         width: 1.85rem !important;
@@ -387,8 +298,7 @@ st.markdown(
     }
 
     [data-testid="stSidebar"] div[class*="st-key-del_allowed_"] button:hover,
-    [data-testid="stSidebar"] div[class*="st-key-del_media_temp_"] button:hover,
-    [data-testid="stSidebar"] div[class*="st-key-del_excl_temp_"] button:hover {
+    [data-testid="stSidebar"] div[class*="st-key-del_media_temp_"] button:hover {
         opacity: 1 !important;
         background: rgba(239, 68, 68, 0.18) !important;
         border: 1px solid rgba(239, 68, 68, 0.4) !important;
@@ -408,33 +318,15 @@ st.markdown(
 
 
 # Setup session state
-from utils import chat_store
-
-active_id = st.session_state.get("active_session_id")
-chat_store.prune_empty_sessions(exclude_id=active_id)
-
-if "active_session_id" not in st.session_state or (active_id and not chat_store.get_session(active_id)):
-    st.session_state.active_session_id = chat_store.ensure_active_session()
-
-if "messages" not in st.session_state:
-    if st.session_state.active_session_id:
-        st.session_state.messages = chat_store.get_session_messages(st.session_state.active_session_id)
-    else:
-        st.session_state.messages = []
+choose_chat()
 
 if "media_feedback" not in st.session_state:
     st.session_state.media_feedback = None
 if "allowed_feedback" not in st.session_state:
     st.session_state.allowed_feedback = None
-if "exclusion_feedback" not in st.session_state:
-    st.session_state.exclusion_feedback = None
 
 # Manage sidebar
 manage_sidebar()
-
-# Inline file links (?open= / ?reveal=) must be handled before rendering,
-# so a link click opens the target instead of just reloading the view.
-sync_chat_session_url()
 
 # Initialize the agent — fingerprint ensures switching provider/model/keys
 # automatically invalidates the cached agent (previously stuck on old provider).
@@ -452,37 +344,45 @@ with st.spinner("Connecting to MCP servers…"):
 if _servers_changed and st.session_state.sidebar_view == "mcp_settings":
     st.rerun()  # The page was drawn before the servers changed.
 
-agent = init_agent(cache_key=(_fingerprint, hub.version))
+_missing = missing_setup(_cfg_snapshot)
+agent = None if _missing else init_agent(cache_key=(_fingerprint, hub.version))
+if not _missing:
+    follow_chat(st.session_state.active_session_id if st.session_state.messages else None)
+curtain = st.empty()
 # Display greeting on empty chat, otherwise show conversation history
-if not st.session_state.messages:
-    st.title("📁 MediaMCP")
-    display_greeting()
-else:
-    display_chat_history()
+welcome = st.empty()
+# Only messages go in `chat`. Anything else in between would move them to another
+# place on the next draw, and the old ones stay visible until that is finished.
+# Another chat goes in the other of two places, so that the last one is removed at
+# once. In the same place, its messages would stay until everything is drawn.
+if st.session_state.get("drawn_chat") != st.session_state.active_session_id:
+    st.session_state.drawn_chat = st.session_state.active_session_id
+    st.session_state.chat_place = 1 - st.session_state.get("chat_place", 1)
+    if st.session_state.messages:
+        hide_page(curtain)
+_places = [st.container() if place == st.session_state.chat_place else st.empty() for place in (0, 1)]
+chat = _places[st.session_state.chat_place]
+if _missing:
+    with welcome.container():
+        render_setup_guide(_cfg_snapshot, _missing)
+elif not st.session_state.messages:
+    with welcome.container():
+        st.title("📁 MediaMCP")
+        display_greeting()
+retry_spot = None
+if st.session_state.messages:
+    with chat:
+        retry_spot = display_chat_history()
+curtain.empty()
 
 # Check agent readiness
-if agent is None:
-    error_type = st.session_state.get("agent_init_error_type")
-    error_msg = st.session_state.get("agent_init_error")
-
-    if error_type == "llm_config":
-        st.info(
-            "⚙️ **LLM Configuration Required**\n\n"
-            f"{error_msg or 'Please configure your LLM provider in the sidebar.'}\n\n"
-            "👉 Open the **⚙️ Settings & Configuration** panel in the sidebar on the left to enter your API key, or switch to **Ollama** for 100% local, keyless operation."
-        )
-    else:
-        st.error(
-            f"⚠️ **Agent Initialization Failed**\n\n"
-            f"{error_msg or 'Please check your AI settings and try again.'}"
-        )
-        if st.button("🔄 Retry Agent Initialization"):
-            init_agent.clear()
-            st.session_state.messages = []
-            st.rerun()
-
-    # Disabled chat input placeholder while unconfigured
-    st.chat_input("Configure your LLM provider in the sidebar to start chatting...", disabled=True)
+if _missing:
+    pass  # There is nothing to chat with yet.
+elif agent is None:
+    if st.button("🔄 Try again"):
+        init_agent.clear()
+        st.rerun()
+    st.bottom.chat_input("The AI model couldn't be loaded", disabled=True)
 else:
     # Handle user input when agent is ready
-    handle_user_input(agent)
+    handle_user_input(agent, welcome, chat, retry_spot)

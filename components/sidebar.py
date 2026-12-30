@@ -1,23 +1,32 @@
 # sidebar.py
+from contextlib import contextmanager
+
 import streamlit as st
 import os
 from pathlib import Path
 from config.settings import (
+    DEFAULT_CONTEXT_LENGTH,
+    MIN_CONTEXT_LENGTH,
     load_config,
     save_config,
     DEFAULT_EXCLUSIONS,
     PROVIDER_DEFAULTS,
+    ATTACHMENTS_DIR,
     WEB_CACHE_DIR,
     fetch_provider_models,
 )
+from client import chat_names
 from client.agent import get_hub
+from config.provider_setup import GUIDES, suggest_model
 from client.image_input import detect_image_support
+from components.chat_list import chat_list
 from components.mcp_settings import render_mcp_settings
+from components.other_devices import render_other_devices
 from utils.fileops_utils import scan_files
 from utils.background_tasks import scan_manager
 from utils import chat_store
 from utils.session_url import sync_session_url
-from utils.deduplication import clean_duplicate_uploads
+from utils.attachments import remove_unused_copies
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -34,8 +43,22 @@ def _dismiss_allowed_feedback():
     st.session_state.allowed_feedback = None
 
 
-def _dismiss_exclusion_feedback():
-    st.session_state.exclusion_feedback = None
+def _save_excluded_names():
+    """Save the names as soon as one is added or removed."""
+    names = []
+    for entry in st.session_state.excluded_names:
+        name = entry.strip().strip("'\"").strip()
+        if "/" in name or "\\" in name:
+            st.toast(f"Use only the name, not a path: {name}")
+        elif name in DEFAULT_EXCLUSIONS:
+            st.toast(f"{name} is always skipped already.")
+        elif name and name not in names:
+            names.append(name)
+    st.session_state.excluded_names = names
+
+    cfg = load_config()
+    cfg.user_exclusion_paths = names
+    _persist_config(cfg)
 
 
 @st.fragment(run_every="1s")
@@ -141,6 +164,49 @@ def _edit_custom_instructions_dialog():
 _edit_system_prompt_dialog = _edit_custom_instructions_dialog
 
 
+def _show_view(view: str):
+    st.session_state.sidebar_view = view
+
+
+def _open_chat(chat_id: str, messages: list):
+    st.session_state.active_session_id = chat_id
+    st.session_state.messages = messages
+    sync_session_url(chat_id)
+
+
+def _new_chat():
+    if st.session_state.messages or not st.session_state.get("active_session_id"):
+        _open_chat(chat_store.create_session("New Chat"), [])
+
+
+def _on_chat_action(action: dict):
+    """What was clicked in the chat list. Runs before the page is drawn again."""
+    chat_id = action["id"]
+    if not chat_store.get_session(chat_id):
+        return  # Deleted in another tab.
+    if action["type"] == "open":
+        _open_chat(chat_id, chat_store.get_session_messages(chat_id))
+    elif action["type"] == "rename":
+        name = " ".join(str(action.get("name") or "").split())[: chat_names.MAX_NAME]
+        if name:
+            chat_store.rename_session(chat_id, name)
+    elif action["type"] == "suggest":
+        chat_names.suggest_name(chat_id)
+        st.session_state.name_asked_for = chat_id
+    elif action["type"] == "delete":
+        chat_store.delete_session(chat_id)
+        remove_unused_copies()
+        if chat_id == st.session_state.get("active_session_id"):
+            _open_chat(chat_store.create_session("New Chat"), [])
+
+
+@st.fragment(run_every="1s")
+def _wait_for_name():
+    """Draw the chat list again as soon as the model has named a chat."""
+    if not chat_names.being_named():
+        st.rerun()
+
+
 def manage_sidebar():
     with st.sidebar:
         if "sidebar_view" not in st.session_state:
@@ -152,15 +218,12 @@ def manage_sidebar():
             # AI / Folders shortcuts sit at the very top, above the Chats header.
             with st.container(key="sidebar_header_toolbar"):
                 col_ai, col_media, col_mcp = st.columns(3, gap="small")
-                if col_ai.button("🧠 AI", key="btn_toggle_to_ai_settings", help="AI Provider & Model Settings", width="stretch"):
-                    st.session_state.sidebar_view = "ai_settings"
-                    st.rerun()
-                if col_media.button("📁 Folders", key="btn_toggle_to_media_settings", help="Media Paths & Indexing", width="stretch"):
-                    st.session_state.sidebar_view = "media_settings"
-                    st.rerun()
-                if col_mcp.button("🔌 Tools", key="btn_toggle_to_mcp_settings", help="MCP Servers & Tools", width="stretch"):
-                    st.session_state.sidebar_view = "mcp_settings"
-                    st.rerun()
+                col_ai.button("🧠 AI", key="btn_toggle_to_ai_settings", help="AI Provider & Model Settings", width="stretch",
+                              on_click=_show_view, args=("ai_settings",))
+                col_media.button("📁 Folders", key="btn_toggle_to_media_settings", help="Media Paths & Indexing", width="stretch",
+                                 on_click=_show_view, args=("media_settings",))
+                col_mcp.button("🔌 Tools", key="btn_toggle_to_mcp_settings", help="MCP Servers & Tools", width="stretch",
+                               on_click=_show_view, args=("mcp_settings",))
 
             st.subheader("💬 Chats")
             try:
@@ -169,20 +232,8 @@ def manage_sidebar():
             except Exception:
                 pass
 
-            # Active provider and model indicator
-
-            # New chat + cleanup (fixed-basis cleanup btn so it never collapses)
-            with st.container(key="sidebar_newchat_toolbar"):
-                col_new, col_dedup = st.columns([4, 1], gap="small", vertical_alignment="center")
-                if col_new.button("➕ New Chat", width="stretch", type="primary", key="sidebar_btn_new_chat"):
-                    new_id = chat_store.create_session("New Chat")
-                    st.session_state.active_session_id = new_id
-                    st.session_state.messages = []
-                    sync_session_url(new_id)
-                    st.rerun()
-                if col_dedup.button("🧹", key="sidebar_btn_dedup_uploads", help="Clean duplicate uploads", width="stretch"):
-                    res = clean_duplicate_uploads("uploads")
-                    st.toast(f"Cleaned {res.get('duplicates_removed', 0)} duplicates ({res.get('bytes_reclaimed', 0):,} bytes saved)")
+            st.button("➕ New Chat", width="stretch", type="primary", key="sidebar_btn_new_chat",
+                      on_click=_new_chat)
 
             # Search bar
             search_query = st.text_input(
@@ -210,64 +261,77 @@ def manage_sidebar():
             count_label = f"{len(sessions)} result{'s' if len(sessions) != 1 else ''}" if search_query else f"{len(sessions)} chat{'s' if len(sessions) != 1 else ''}"
             st.caption(count_label)
 
-            # Session list
-            for s in sessions[:50]:
-                s_id = s["id"]
-                is_active = (s_id == active_id)
-                title = (s.get("title") or "New Chat").strip()
-                display_title = (title[:24] + "...") if len(title) > 27 else title
-                btn_label = f"{'💬' if is_active else '💭'} {display_title}"
-
-                c_link, c_del = st.columns([5.5, 1], gap="small", vertical_alignment="center")
-                if c_link.button(
-                    btn_label,
-                    key=f"session_link_{s_id}",
-                    width="stretch",
-                    type="primary" if is_active else "secondary",
-                    help=f"{title}\nMessages: {s.get('msg_count', 0)}\nUpdated: {s.get('updated_at', '')[:10]}",
-                ):
-                    if s_id == active_id:
-                        continue
-                    st.session_state.active_session_id = s_id
-                    st.session_state.messages = chat_store.get_session_messages(s_id)
-                    sync_session_url(s_id)
-                    # Exactly one explicit rerun: query-param writes don't
-                    # rerun by themselves, and without this the sidebar
-                    # highlight (computed from active_id above) lags a run.
-                    st.rerun()
-
-                if c_del.button("🗑️", key=f"session_del_{s_id}", width="stretch", type="secondary", help=f"Delete '{title}'"):
-                    chat_store.delete_session(s_id)
-                    if s_id == active_id:
-                        next_id = chat_store.create_session("New Chat")
-                        st.session_state.active_session_id = next_id
-                        st.session_state.messages = []
-                        sync_session_url(next_id)
-                    st.rerun()
+            naming = chat_names.being_named()
+            chat_list(
+                [
+                    {
+                        "id": s["id"],
+                        "name": (s.get("title") or "New Chat").strip(),
+                        "active": s["id"] == active_id,
+                        "naming": s["id"] in naming,
+                        "details": f"Messages: {s.get('msg_count', 0)}\nUpdated: {s.get('updated_at', '')[:10]}",
+                    }
+                    for s in sessions[:50]
+                ],
+                _on_chat_action,
+            )
+            if naming:
+                _wait_for_name()
+            problem = chat_names.take_error(st.session_state.get("name_asked_for"))
+            if problem:
+                st.toast(problem, icon="⚠️")
 
         elif view == "ai_settings":
-            if st.button("⬅️ Back to Chats", key="btn_back_from_ai", help="Back to Chats", width="stretch"):
-                st.session_state.sidebar_view = "chats"
-                st.rerun()
+            st.button("⬅️ Back to Chats", key="btn_back_from_ai", help="Back to Chats", width="stretch",
+                      on_click=_show_view, args=("chats",))
             st.subheader("🧠 AI Config")
 
             _render_ai_settings()
 
         elif view == "media_settings":
-            if st.button("⬅️ Back to Chats", key="btn_back_from_media", help="Back to Chats", width="stretch"):
-                st.session_state.sidebar_view = "chats"
-                st.rerun()
+            st.button("⬅️ Back to Chats", key="btn_back_from_media", help="Back to Chats", width="stretch",
+                      on_click=_show_view, args=("chats",))
             st.subheader("📁 Paths & Rules")
 
             _render_media_settings()
 
         elif view == "mcp_settings":
-            if st.button("⬅️ Back to Chats", key="btn_back_from_mcp", help="Back to Chats", width="stretch"):
-                st.session_state.sidebar_view = "chats"
-                st.rerun()
+            st.button("⬅️ Back to Chats", key="btn_back_from_mcp", help="Back to Chats", width="stretch",
+                      on_click=_show_view, args=("chats",))
             st.subheader("🔌 MCP Servers")
 
             render_mcp_settings(get_hub())
+
+
+@contextmanager
+def _beside_refresh(key: str):
+    """Put a model field in a row with the button that loads the models again."""
+    with st.container(key=f"model_row_{key}", horizontal=True, vertical_alignment="bottom", gap="small"):
+        yield
+        st.button("🔄", key=key, help="Load the list of models again", on_click=_get_provider_models.clear)
+
+
+def _context_length_input(current: int):
+    def save():
+        cfg = load_config()
+        cfg.llm_context_length = int(st.session_state.sidebar_context_length)
+        _persist_config(cfg)  # The agent is built again, see config_fingerprint.
+
+    chosen = st.number_input(
+        "Context length (tokens)",
+        min_value=MIN_CONTEXT_LENGTH,
+        value=current,
+        step=1024,
+        key="sidebar_context_length",
+        help="How much the model can take in at once: instructions, tools, the chat and what it reads. "
+        f"More needs more memory and can be slower. The default is {DEFAULT_CONTEXT_LENGTH:,}.",
+        on_change=save,
+    )
+    if chosen < 8192:
+        st.warning(
+            "The instructions and tools alone take about 5,000 tokens. With less than 8,192, the model "
+            "can lose the start of the chat. Switching off tools you don't need helps."
+        )
 
 
 def _render_ai_settings():
@@ -345,7 +409,8 @@ def _render_ai_settings():
             if api_key_val:
                 st.caption(f"✓ Connected to **{preset['name']}**")
             else:
-                st.caption(f"⚠️ API key required for **{preset['name']}**")
+                label, link = GUIDES[selected_provider].link
+                st.caption(f"⚠️ API key required for **{preset['name']}**. [{label} ↗]({link})")
         else:
             api_key_val = ""
             st.caption(f"✓ **{preset['name']}** runs locally without an API key.")
@@ -407,12 +472,6 @@ def _render_ai_settings():
                     active_provider, active_key.strip(), active_url.strip()
                 )
 
-        col_lbl, col_btn = st.columns([3, 1], vertical_alignment="bottom")
-        col_lbl.markdown("**Model**")
-        if col_btn.button("Refresh", key="btn_refresh_models_config", help="Refresh models list from provider"):
-            _get_provider_models.clear()
-            st.rerun()
-
         current_configured_model = config.get_model_for_provider(active_provider) or config.llm_model or ""
 
         def _on_model_change():
@@ -449,7 +508,7 @@ def _render_ai_settings():
             # If no model is configured for this provider yet, auto-select the first available text chat model
             if not current_configured_model or current_configured_model not in fetched_models:
                 if not current_configured_model:
-                    current_configured_model = fetched_models[0]
+                    current_configured_model = suggest_model(active_provider, fetched_models)
                     config.llm_model = current_configured_model
                     config.set_model_for_provider(active_provider, current_configured_model)
                     _persist_config(config)
@@ -463,14 +522,14 @@ def _render_ai_settings():
                 else len(model_options) - 1
             )
 
-            chosen_model_option = st.selectbox(
-                "Model",
-                options=model_options,
-                index=default_model_idx,
-                key=f"sidebar_model_select_{active_provider}",
-                label_visibility="collapsed",
-                on_change=_on_model_change,
-            )
+            with _beside_refresh("btn_refresh_models_config"):
+                chosen_model_option = st.selectbox(
+                    "Model",
+                    options=model_options,
+                    index=default_model_idx,
+                    key=f"sidebar_model_select_{active_provider}",
+                    on_change=_on_model_change,
+                )
 
             if chosen_model_option == "(Custom / Other)":
                 st.text_input(
@@ -485,15 +544,15 @@ def _render_ai_settings():
         else:
             if active_requires_key and not active_key:
                 st.info(f"Enter {active_preset['name']} API key in Provider Setup to load models.")
-            st.text_input(
-                "Model Name",
-                value=current_configured_model,
-                placeholder="Enter model name...",
-                key=f"sidebar_manual_model_input_{active_provider}",
-                label_visibility="collapsed",
-                autocomplete="off",
-                on_change=_on_manual_model_change,
-            )
+            with _beside_refresh("btn_refresh_models_config"):
+                st.text_input(
+                    "Model",
+                    value=current_configured_model,
+                    placeholder="Enter model name...",
+                    key=f"sidebar_manual_model_input_{active_provider}",
+                    autocomplete="off",
+                    on_change=_on_manual_model_change,
+                )
             st.caption("Using manual model specification")
 
         if fetch_error:
@@ -569,6 +628,8 @@ def _render_ai_settings():
                     st.caption("ℹ️ Using provider default temperature.")
                 else:
                     st.caption(f"Custom temperature: **{float(config.llm_temperature):.2f}**")
+            if active_provider == "ollama":
+                _context_length_input(config.llm_context_length)
 
     # --- 3. Visual AI (for `inspect_image`) — sibling expander, not nested ---
     vision_enabled_current = bool(getattr(config, "vision_enabled", False))
@@ -669,12 +730,6 @@ def _render_ai_settings():
                     text_only=False,
                 )
 
-        _v_col_lbl, _v_col_btn = st.columns([3, 1], vertical_alignment="bottom")
-        _v_col_lbl.markdown("**Vision Model**")
-        if _v_col_btn.button("Refresh", key="btn_refresh_vision_models", help="Refresh vision models list from provider"):
-            _get_provider_models.clear()
-            st.rerun()
-
         _current_vision_model = (getattr(config, "vision_model", "") or "").strip()
 
         if _fetched_vision_models:
@@ -685,14 +740,14 @@ def _render_ai_settings():
                 else len(_vision_options) - 1 if _current_vision_model
                 else 0
             )
-            _chosen_vision = st.selectbox(
-                "Vision Model",
-                options=_vision_options,
-                index=_vision_default_idx,
-                key=f"sidebar_vision_model_select_{vision_provider_val}",
-                label_visibility="collapsed",
-                on_change=_on_vision_model_select,
-            )
+            with _beside_refresh("btn_refresh_vision_models"):
+                _chosen_vision = st.selectbox(
+                    "Vision Model",
+                    options=_vision_options,
+                    index=_vision_default_idx,
+                    key=f"sidebar_vision_model_select_{vision_provider_val}",
+                    on_change=_on_vision_model_select,
+                )
             if _chosen_vision == "(Custom / Other)":
                 st.text_input(
                     "Custom Vision Model Name",
@@ -703,20 +758,20 @@ def _render_ai_settings():
                     help="Must be a vision-capable model on the selected vision provider.",
                     on_change=_on_vision_custom_model_change,
                 )
-            st.caption(f"✓ {len(_fetched_vision_models)} text models available from {_vision_preset.get('name', vision_provider_val)}")
+            st.caption(f"✓ {len(_fetched_vision_models)} models available from {_vision_preset.get('name', vision_provider_val)}")
         else:
             if _vision_requires_key and not _vision_key:
                 st.info(f"Enter {_vision_preset.get('name', vision_provider_val)} API key in Provider Setup to load models.")
-            st.text_input(
-                "Vision Model Name",
-                value=_current_vision_model,
-                placeholder="e.g. gpt-4o, claude-3-5-sonnet-20241022, gemini-1.5-pro",
-                key=f"sidebar_vision_manual_model_input_{vision_provider_val}",
-                label_visibility="collapsed",
-                autocomplete="off",
-                help="Must be a vision-capable model on the selected vision provider.",
-                on_change=_on_vision_manual_model_change,
-            )
+            with _beside_refresh("btn_refresh_vision_models"):
+                st.text_input(
+                    "Vision Model",
+                    value=_current_vision_model,
+                    placeholder="Enter model name...",
+                    key=f"sidebar_vision_manual_model_input_{vision_provider_val}",
+                    autocomplete="off",
+                    help="Must be a vision-capable model on the selected vision provider.",
+                    on_change=_on_vision_manual_model_change,
+                )
             st.caption("Using manual model specification")
 
         if _vision_fetch_error:
@@ -738,9 +793,6 @@ def _render_media_settings():
             str(p) for p in config.user_media_index_allowed_paths
         ]
 
-    if "temp_exclusion_patterns" not in st.session_state:
-        st.session_state.temp_exclusion_patterns = list(config.user_exclusion_paths)
-
     # One-time cleanup of legacy per-row widget keys from the old ambiguous
     # single-form layout (media_path_{i} / exclusion_pattern_{i} / remove_*).
     # Those stale keys could resurrect deleted rows after the refactor.
@@ -759,7 +811,7 @@ def _render_media_settings():
     is_files_active = bg_scan.get("task_type") == "files" and bg_scan.get("status") in ("running", "done", "error", "cancelled")
 
     has_media_feedback = bool(st.session_state.get("media_feedback")) or is_media_active
-    with st.expander("🖼️ Media Index Paths (Image Search & Scan)", expanded=has_media_feedback):
+    with st.expander("🖼️ Media Index Paths", expanded=has_media_feedback):
         st.caption("Directories scanned and indexed for semantic and visual image search.")
 
         # --- Step 1: pending list (unsaved edits live here) ---
@@ -784,7 +836,7 @@ def _render_media_settings():
 
         # --- Add: its own form so Enter only adds ---
         st.markdown("**Add a new path**")
-        with st.form(key="media_add_form", clear_on_submit=True):
+        with st.form(key="media_add_form", clear_on_submit=True, border=False):
             new_media_path = st.text_input(
                 "New media path",
                 placeholder="Paste a directory…",
@@ -818,10 +870,7 @@ def _render_media_settings():
                         st.session_state.temp_media_paths.append(norm_new)
                         st.rerun()
 
-        st.markdown("---")
-
         # --- Persist: single regular button, never a form submit ---
-        st.markdown("**Save**")
         scan_button = st.button(
             "Save & Scan", key="btn_media_save_scan", width="stretch", type="primary",
             help="Save the pending list above, then start a media scan.",
@@ -862,16 +911,10 @@ def _render_media_settings():
                 "OK", key="dismiss_media_feedback", on_click=_dismiss_media_feedback
             )
 
-    with st.expander("📂 Allowed Paths (Agent Access)", expanded=is_files_active):
+    with st.expander("📂 Allowed Paths", expanded=is_files_active):
         st.caption("Folders the AI agent can inspect and operate on.")
 
-        # Built-in Default Uploads Sandbox (Always Allowed)
-        from config.settings import DEFAULT_UPLOADS_DIR
-        uploads_resolved = str(DEFAULT_UPLOADS_DIR.resolve())
-        st.markdown(f"🔒 `{uploads_resolved}` (Uploads)")
-
-        # Custom user-configured paths
-        user_paths = [str(p) for p in config.user_allowed_paths if str(p) != uploads_resolved]
+        user_paths = [str(p) for p in config.user_allowed_paths]
 
         if user_paths:
             for i, path in enumerate(user_paths):
@@ -885,7 +928,7 @@ def _render_media_settings():
                     st.rerun()
 
         # Dedicated Add form so Enter ONLY means Add (never Scan).
-        with st.form(key="allowed_add_form", clear_on_submit=True):
+        with st.form(key="allowed_add_form", clear_on_submit=True, border=False):
             new_path = st.text_input(
                 "Add folder",
                 placeholder="Paste a folder path…",
@@ -904,25 +947,22 @@ def _render_media_settings():
                     st.toast(f"Path does not exist or is not a directory: {new_path_val}")
                 else:
                     resolved_new = str(Path(new_path_val).expanduser().resolve())
-                    if resolved_new == uploads_resolved:
-                        st.toast("Uploads directory is already allowed by default.")
+                    current = set()
+                    for p in config.user_allowed_paths:
+                        try:
+                            current.add(str(Path(str(p)).expanduser().resolve()))
+                        except Exception:
+                            current.add(str(p))
+                    if resolved_new in current:
+                        st.toast("Path already added.")
                     else:
-                        current = set()
-                        for p in config.user_allowed_paths:
-                            try:
-                                current.add(str(Path(str(p)).expanduser().resolve()))
-                            except Exception:
-                                current.add(str(p))
-                        if resolved_new in current:
-                            st.toast("Path already added.")
-                        else:
-                            config.user_allowed_paths.append(Path(resolved_new))
-                            _persist_config(config)
-                            st.rerun()
+                        config.user_allowed_paths.append(Path(resolved_new))
+                        _persist_config(config)
+                        st.rerun()
 
         if st.button("🔄 Scan Files", key="btn_scan_allowed", width="stretch", type="primary",
-                     help="Scan all allowed folders (uploads + custom paths)."):
-            valid = [str(p) for p in config.allowed_paths if os.path.isdir(str(p)) and p != WEB_CACHE_DIR]
+                     help="Scan all allowed folders."):
+            valid = [str(p) for p in config.allowed_paths if os.path.isdir(str(p)) and p not in (WEB_CACHE_DIR, ATTACHMENTS_DIR)]
             if not valid:
                 st.toast("No valid directories to scan.")
             elif scan_manager.is_running():
@@ -933,111 +973,26 @@ def _render_media_settings():
 
         _render_scan_progress("files")
 
-    has_exclusion_feedback = bool(st.session_state.get("exclusion_feedback"))
-    with st.expander("🚫 Exclusion Patterns (Filter Rules)", expanded=has_exclusion_feedback):
-        st.caption("Add patterns to exclude from searches and scans (e.g., '*.tmp', 'backup')")
-        st.info(
-            f"ℹ️ {len(DEFAULT_EXCLUSIONS)} default exclusions are always active (e.g., node_modules, __pycache__, .git, Windows, $Recycle.Bin, *.tmp)."
+    with st.expander("🚫 Excluded Names", expanded=False):
+        st.caption("Files and folders to skip. Used from the next scan on.")
+        st.multiselect(
+            "Skip these names",
+            options=config.user_exclusion_paths,
+            default=config.user_exclusion_paths,
+            key="excluded_names",
+            accept_new_options=True,
+            placeholder="Type a name and press Enter",
+            help=(
+                "`backup` skips every file or folder with exactly that name.\n\n"
+                "`*.log` skips names that end in .log.\n\n"
+                "`temp_*` skips names that start with temp_."
+            ),
+            on_change=_save_excluded_names,
         )
+        with st.expander(f"{len(DEFAULT_EXCLUSIONS)} names are always skipped"):
+            st.markdown(" ".join(f"`{name}`" for name in sorted(DEFAULT_EXCLUSIONS, key=str.lower)))
 
-        # Pending list OUTSIDE any form so Enter can never trigger Remove/Save.
-        st.markdown(
-            f"**Current patterns** ({len(st.session_state.temp_exclusion_patterns)})"
-        )
-        if not st.session_state.temp_exclusion_patterns:
-            st.caption("No custom patterns yet. Add one below, then Save.")
-        else:
-            for i, pattern in enumerate(list(st.session_state.temp_exclusion_patterns)):
-                col1, col2 = st.columns([5, 1], vertical_alignment="center")
-                col1.markdown(f"`{pattern}`")
-                if col2.button("✕", key=f"del_excl_temp_{i}", help=f"Remove '{pattern}'"):
-                    st.session_state.temp_exclusion_patterns.pop(i)
-                    st.rerun()
-
-        # Add form: Enter only adds.
-        st.markdown("**Add a new pattern**")
-        with st.form(key="exclusion_add_form", clear_on_submit=True):
-            new_pattern = st.text_input(
-                "New exclusion pattern",
-                placeholder="e.g. '*.tmp', 'backup'…",
-                key="exclusion_add_input",
-                label_visibility="collapsed",
-                autocomplete="off",
-            )
-            add_pattern_button = st.form_submit_button("➕ Add Pattern", width="stretch")
-
-            if add_pattern_button:
-                candidate = (new_pattern or "").strip()
-                if not candidate:
-                    st.warning("Please enter a pattern.")
-                elif candidate in st.session_state.temp_exclusion_patterns:
-                    st.warning(f"Pattern '{candidate}' is already in the list.")
-                else:
-                    st.session_state.temp_exclusion_patterns.append(candidate)
-                    st.rerun()
-
-        st.markdown("---")
-        st.markdown("**Save**")
-        save_exclusion_button = st.button(
-            "Save Exclusion Patterns",
-            key="btn_save_exclusions",
-            width="stretch",
-            type="primary",
-            help="Save the pending list above.",
-        )
-
-        if save_exclusion_button:
-            try:
-                config.user_exclusion_paths = (
-                    st.session_state.temp_exclusion_patterns
-                )
-                _persist_config(config)
-
-                st.session_state.exclusion_feedback = {
-                    "status": "success",
-                    "message": f"✅ Saved {len(st.session_state.temp_exclusion_patterns)} user exclusion pattern(s)! ({len(DEFAULT_EXCLUSIONS)} default patterns are always active)",
-                }
-                st.session_state.pop("temp_exclusion_patterns", None)
-                st.rerun()
-            except Exception as e:
-                st.session_state.exclusion_feedback = {
-                    "status": "error",
-                    "message": f"❌ Failed to save exclusions: {e}",
-                }
-                st.rerun()
-
-        st.markdown(
-            """
-            <details>
-            <summary><b>📖 Pattern Examples (click to expand)</b></summary>
-            <br/>
-
-            **Wildcard patterns:**
-            - `*.log` - Exclude all .log files
-            - `*.tmp` - Exclude all .tmp files
-            - `temp_*` - Exclude files starting with 'temp_'
-            
-            **Folder names:**
-            - `backup` - Exclude any folder named 'backup'
-            - `cache` - Exclude any folder named 'cache'
-            - `old_data` - Exclude any folder named 'old_data'
-            
-            **File names:**
-            - `config.local` - Exclude specific file
-            - `.env.local` - Exclude specific file
-            </details>
-            """,
-            unsafe_allow_html=True,
-        )
-
-        if st.session_state.exclusion_feedback:
-            fb = st.session_state.exclusion_feedback
-            status_map.get(fb.get("status", "info"), st.info)(fb.get("message", ""))
-            st.button(
-                "OK",
-                key="dismiss_exclusion_feedback",
-                on_click=_dismiss_exclusion_feedback,
-            )
+    render_other_devices()
 
     with st.expander("📤 Export Image Metadata (CSV)", expanded=False):
         st.caption("Download the entire indexed images database (path, EXIF, GPS, location) as CSV. Exports stream in chunks, so any size is safe.")

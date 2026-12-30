@@ -10,12 +10,17 @@ from typing import List, Any, Tuple, Optional
 CONFIG_DIR = Path(__file__).parent
 PROJECT_ROOT = CONFIG_DIR.parent
 CONFIG_FILE_PATH = CONFIG_DIR / "config.json"
+
+# Where older versions copied attached files. Old chats can still use them.
 DEFAULT_UPLOADS_DIR = PROJECT_ROOT / "uploads"
 
 # Pages saved by the web_fetch tool, readable so the agent can look further into them.
 WEB_CACHE_DIR = PROJECT_ROOT / "cache" / "web"
 
-DEFAULT_ALLOWED_PATHS: List[Path] = [DEFAULT_UPLOADS_DIR, WEB_CACHE_DIR]
+# Attached files that aren't on this computer yet, such as pasted screenshots.
+ATTACHMENTS_DIR = PROJECT_ROOT / "cache" / "attachments"
+
+DEFAULT_ALLOWED_PATHS: List[Path] = [WEB_CACHE_DIR, ATTACHMENTS_DIR]
 DEFAULT_MEDIA_INDEX_PATHS: List[Path] = []
 DEFAULT_EXCLUSIONS = [
     # --- Dev caches, virtual environments, and dependencies ---
@@ -368,6 +373,12 @@ def fetch_provider_models(provider: str, api_key: str = "", base_url: str = "", 
 
 
 # --- Configuration Management ---
+# Tokens. On most computers Ollama gives models 4,000 by itself, which the instructions
+# and tools fill already, and then it drops the start of the conversation silently.
+DEFAULT_CONTEXT_LENGTH = 16384
+MIN_CONTEXT_LENGTH = 2048
+
+
 @dataclass
 class Config:
     """
@@ -378,6 +389,7 @@ class Config:
     user_allowed_paths: List[Path] = field(default_factory=list)
     user_media_index_allowed_paths: List[Path] = field(default_factory=list)
     user_exclusion_paths: List[str] = field(default_factory=list)
+    open_to_network: bool = False  # Whether other devices can open the app.
 
     # LLM Settings
     llm_provider: str = "openai"
@@ -385,6 +397,7 @@ class Config:
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_temperature: Optional[float] = None
+    llm_context_length: int = DEFAULT_CONTEXT_LENGTH  # Only for Ollama.
     llm_keys: dict = field(default_factory=dict)
     llm_models: dict = field(default_factory=dict)
     llm_custom_instructions: str = ""
@@ -480,6 +493,7 @@ class Config:
                     str(p) for p in self.user_media_index_allowed_paths
                 ],
                 "exclusion_paths": self.user_exclusion_paths,
+                "open_to_network": self.open_to_network,
             },
             "llm": {
                 "provider": self.llm_provider,
@@ -487,6 +501,7 @@ class Config:
                 "base_url": self.llm_base_url,
                 "api_key": self.llm_api_key,
                 "temperature": self.llm_temperature,
+                "context_length": self.llm_context_length,
                 "keys": self.llm_keys,
                 "models": getattr(self, "llm_models", {}),
                 "custom_instructions": self.llm_custom_instructions,
@@ -545,6 +560,11 @@ class Config:
         except (TypeError, ValueError):
             llm_temperature = None
 
+        try:
+            context_length = max(MIN_CONTEXT_LENGTH, int(llm_data["context_length"]))
+        except (KeyError, TypeError, ValueError):
+            context_length = DEFAULT_CONTEXT_LENGTH
+
         return cls(
             user_allowed_paths=_parse_paths(user_data.get("allowed_paths", [])),
             user_media_index_allowed_paths=_parse_paths(
@@ -555,11 +575,13 @@ class Config:
                     "user_exclusion_paths", user_data.get("exclusion_paths", [])
                 )
             ),
+            open_to_network=user_data.get("open_to_network") is True,
             llm_provider=provider,
             llm_model=model_name,
             llm_base_url=llm_data.get("base_url", ""),
             llm_api_key=api_key,
             llm_temperature=llm_temperature,
+            llm_context_length=context_length,
             llm_keys=llm_keys,
             llm_models=llm_models,
             llm_custom_instructions=custom_instructions,
@@ -585,10 +607,9 @@ def resolve_api_key(config: "Config", provider: str) -> str:
 
 def _ensure_config_file() -> None:
     """
-    Ensures the config file and default directories exist. Creates a config
+    Ensures the config file exists. Creates a config
     file with the project root as the default user path if one is not found.
     """
-    DEFAULT_UPLOADS_DIR.mkdir(exist_ok=True)
     if not CONFIG_FILE_PATH.exists():
         default_config = {
             "system": {

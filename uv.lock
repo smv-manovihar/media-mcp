@@ -2062,6 +2062,19 @@ wheels = [
 ]
 
 [[package]]
+name = "langchain-ollama"
+version = "1.2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "langchain-core" },
+    { name = "ollama" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/26/90/d9ce5218e10b01088f4d2cc945c2331efd1834dbc22b23ff1bfeacc7619f/langchain_ollama-1.2.0.tar.gz", hash = "sha256:779e1d9c8c74a9bd870f3a464028e14fc29a8b3e54e0cdd14965c6e200009362", size = 131108, upload-time = "2026-11-23T16:15:52.539Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/69/8d/c14e9c49f1cfc210c9f48e0a84f51c5df1fa92e5a99b9d45915ca5f09e98/langchain_ollama-1.2.0-py3-none-any.whl", hash = "sha256:c0618c6557dd80aeb3a061433a7cb28bd0f45e2762cb4c9793d9542c127874ea", size = 31470, upload-time = "2026-11-23T16:15:51.758Z" },
+]
+
+[[package]]
 name = "langchain-openai"
 version = "1.8.7"
 source = { registry = "https://pypi.org/simple" }
@@ -2520,6 +2533,7 @@ dependencies = [
     { name = "langchain-anthropic" },
     { name = "langchain-google-genai" },
     { name = "langchain-groq" },
+    { name = "langchain-ollama" },
     { name = "langchain-openai" },
     { name = "langgraph" },
     { name = "langgraph-checkpoint" },
@@ -2531,6 +2545,7 @@ dependencies = [
     { name = "openai" },
     { name = "openpyxl" },
     { name = "pillow" },
+    { name = "pymediainfo" },
     { name = "pypdf" },
     { name = "python-docx" },
     { name = "requests" },
@@ -2557,6 +2572,7 @@ requires-dist = [
     { name = "langchain-anthropic", specifier = ">=1.7.2" },
     { name = "langchain-google-genai", specifier = ">=4.4.0" },
     { name = "langchain-groq", specifier = ">=0.3.8" },
+    { name = "langchain-ollama", specifier = ">=1.2.0" },
     { name = "langchain-openai", specifier = ">=1.6.2" },
     { name = "langgraph", specifier = ">=1.0.1" },
     { name = "langgraph-checkpoint", specifier = ">=4.2.0" },
@@ -2567,6 +2583,7 @@ requires-dist = [
     { name = "openai", specifier = ">=3.13.0" },
     { name = "openpyxl", specifier = ">=3.1.5" },
     { name = "pillow", specifier = ">=11.3.0" },
+    { name = "pymediainfo", specifier = ">=8.0.0" },
     { name = "pypdf", specifier = ">=6.18.1" },
     { name = "python-docx", specifier = ">=1.2.0" },
     { name = "requests", specifier = ">=2.32.5" },
@@ -3365,6 +3382,19 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/33/17/2bb072de0b990303c985f26869fd47bb179024a051f47e7f9d208eb92f8e/oauthlib-4.0.1.tar.gz", hash = "sha256:3d73febdb6faa00f277c81fb04be7b7586fb96fc3b7f0b9c772dada69a25ede7", size = 191219, upload-time = "2026-10-31T09:52:58.008Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/df/ef/3b8adde1b32a6f540758bff734d3442c621734c83708e5f02b0ba2f43b84/oauthlib-4.0.1-py3-none-any.whl", hash = "sha256:498a298876e996301950a5b053d12c31628bb7b895db03666430c69ce182eb61", size = 161934, upload-time = "2026-10-31T09:52:56.206Z" },
+]
+
+[[package]]
+name = "ollama"
+version = "0.6.5"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+    { name = "pydantic" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/2b/27/5be700d820dc5e429519777bb97102576042e1168ccd138c61774b7eb6d2/ollama-0.6.5.tar.gz", hash = "sha256:0d1eb35e5ed7ab98c87a08b2f9012abb491ce96cedfcc06ee3985f384d5284cd", size = 59995, upload-time = "2026-12-03T22:42:47.785Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/07/8a/5566abb4bd6c283be2c1bf10f9d2a82cca1634bb4a98461f7abef0b4e5b6/ollama-0.6.5-py3-none-any.whl", hash = "sha256:0f728db8cfe36eb84e7b0cecdc320033dd6a9ccd4444fd0fdb82fd06c07fca8c", size = 16955, upload-time = "2026-12-03T22:42:46.76Z" },
 ]
 
 [[package]]
@@ -4522,6 +4552,20 @@ wheels = [
 [package.optional-dependencies]
 crypto = [
     { name = "cryptography" },
+]
+
+[[package]]
+name = "pymediainfo"
+version = "8.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/65/4a/e4d7dacab4a4ccfdfc129f7731aa8fb1e2f32a22e8ef28ed7bc09f4e72d8/pymediainfo-8.0.0.tar.gz", hash = "sha256:ec77eabf7979f49c64e9e9b4014edf1304945bf82760f3b61b2a0b3105d014c7", size = 540717, upload-time = "2026-12-17T23:23:27.171Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6e/d2/c9b33d2d18d0efa6f0f34ea473701ca599ebdfbdae2e3b0b414c8c47aaf7/pymediainfo-8.0.0-py3-none-macosx_10_10_universal2.whl", hash = "sha256:442af455875f31fe37cf3754d963c21e5c3a5c6ad538626dbc7037313a78579b", size = 10964467, upload-time = "2026-12-17T23:23:15.468Z" },
+    { url = "https://files.pythonhosted.org/packages/c1/89/605c67baf2eff0800a9a06dda501e8b4852c708162e8477432529d4e7078/pymediainfo-8.0.0-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:64077411a8c123936ca5a496b01dcdaf9479f46690508181253012c27922f120", size = 9800978, upload-time = "2026-12-17T23:23:17.562Z" },
+    { url = "https://files.pythonhosted.org/packages/61/ea/954c35e413c10771d6f028212f08a1b487fbc5da8ee838c437291848bbaa/pymediainfo-8.0.0-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:d378f552b47a1caa46b573ac2a5a13736e52c0ff71fc9194c252e286df0c97f5", size = 9399803, upload-time = "2026-12-17T23:23:19.942Z" },
+    { url = "https://files.pythonhosted.org/packages/4d/e1/e71ca314cc2acb9734d76722b3f7d9b3f6bab56d4a5b6e284ddb5b266047/pymediainfo-8.0.0-py3-none-win32.whl", hash = "sha256:0346ae28ee64096dcafa0032fd33cd18d4e2b6f5a394eccd98d23b242e1d20ed", size = 4649766, upload-time = "2026-12-17T23:23:21.71Z" },
+    { url = "https://files.pythonhosted.org/packages/ad/4c/ca2816539f9b9b3e072e96355a9f98cf07912247729964ed15e7f25595a5/pymediainfo-8.0.0-py3-none-win_amd64.whl", hash = "sha256:e145465d0a01095dc0a189d8e60a7d9ffe0e2d9feed4d59c80a2355251b2cd96", size = 4897228, upload-time = "2026-12-17T23:23:23.307Z" },
+    { url = "https://files.pythonhosted.org/packages/b1/8d/2b58462c2c03b7eaad4745c50e1578228f654a97c09071625136ab4527bf/pymediainfo-8.0.0-py3-none-win_arm64.whl", hash = "sha256:cdf912d4712917bd0456e69e916bba7595f3ca1f2ed7614a093b13d70143ae8e", size = 9832639, upload-time = "2026-12-17T23:23:25.212Z" },
 ]
 
 [[package]]

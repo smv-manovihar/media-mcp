@@ -1,16 +1,20 @@
 """Web server: search the web and extract readable content from pages."""
 from __future__ import annotations
+import asyncio
 import time
-import traceback
 import nltk
+import requests
 import re
 import math
 from datetime import datetime
 from bs4 import BeautifulSoup
 from ddgs import DDGS
-from urllib.parse import urlparse
-from typing import Dict, Any, Generator, List, Literal, Tuple
+from fastmcp import Client
+from urllib.parse import quote, urlparse
+from concurrent.futures import ThreadPoolExecutor
+from typing import Annotated, Any, Dict, List, Literal, Tuple
 from mcp.server import MCPServer
+from pydantic import Field
 
 from servers.access import READ_ONLY
 from utils import web_pages
@@ -41,14 +45,22 @@ DEFAULT_TIMEOUT = 10
 MIN_DELAY_BETWEEN_REQUESTS = 1.0
 
 # Context-friendly limits to protect LLM context window
+MAX_PAGE_CHARS = 50_000  # How much of a page is searched for the answer.
 MAX_EXTRACT_CHARS = 1200
 MAX_ANSWER_CHARS = 800
 MAX_SENTENCES = 6
-MAX_EXCERPT_PER_SOURCE = 150
+MAX_EXCERPT_PER_SOURCE = 300
+
+
+# In the order they are tried.
+EXA_URL = "https://mcp.exa.ai/mcp"
+SEARCH_ENGINES = ("exa", "yahoo", "duckduckgo", "brave", "mojeek", "startpage")
+ENGINE_PAUSE = 120  # Seconds.
 
 
 # --- State Management ---
 _domain_last_request: Dict[str, float] = {}
+_engine_paused_until: Dict[str, float] = {}
 
 
 # --- Helper Functions ---
@@ -86,43 +98,103 @@ STOPWORDS = set(stopwords.words("english"))
 
 
 # --- Agent Tools ---
-@mcp.tool(annotations=READ_ONLY)
-def current_datetime():
-    """Get the current date and time."""
-    return {"date": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+def _search_exa(query: str, max_results: int) -> List[Dict[str, str]]:
+    """
+    Exa's public MCP server: made for programs and usable without a key, up to a
+    limit. Its results include the relevant parts of each page.
+    """
 
+    async def ask():
+        async with Client(EXA_URL, timeout=20, init_timeout=10) as client:
+            return await client.call_tool(
+                "web_search_exa", {"query": query, "numResults": max_results}
+            )
 
-def search_web(query: str, max_results: int = 10) -> Dict[str, Any]:
-    """Performs a web search using DuckDuckGo."""
-    print(f"-> Searching for: '{query}'")
     try:
-        results_generator: Generator[Dict[str, str], None, None] = DDGS(
-            timeout=DEFAULT_TIMEOUT
-        ).text(query=query, max_results=max_results)
-        results = [
-            {
-                "title": r.get("title", ""),
-                "href": r.get("href", ""),
-                "snippet": r.get("body", ""),
-            }
-            for r in results_generator
-        ]
-        return {"results": results}
+        text = "\n".join(b.text for b in asyncio.run(ask()).content if b.type == "text")
     except Exception as e:
-        return {
-            "error": f"search_web failed: {str(e)}",
-            "trace": traceback.format_exc(),
+        print(f"-> exa: {type(e).__name__}: {e}")
+        return []
+
+    results = []
+    for entry in re.split(r"\n+---\n+(?=Title: )", text):
+        fields = dict(re.findall(r"^(Title|URL|Published): (.+)$", entry.partition("\nHighlights:")[0], re.M))
+        passages = entry.partition("\nHighlights:")[2].strip()
+        if fields.get("URL", "").startswith(("http://", "https://")):
+            results.append({
+                "title": fields.get("Title", ""),
+                "href": fields["URL"],
+                "snippet": " ".join(passages.split()),
+                "text": passages,
+                "published": fields.get("Published", "")[:10],
+            })
+    return results
+
+
+def _search_engine(engine: str, query: str, max_results: int) -> List[Dict[str, str]]:
+    """Results from one engine. Empty when it finds nothing or refuses to answer."""
+    if engine == "exa":
+        return _search_exa(query, max_results)
+    try:
+        found = DDGS(timeout=DEFAULT_TIMEOUT).text(query, max_results=max_results, backend=engine)
+    except Exception as e:  # ddgs also raises this way when there are no results.
+        print(f"-> {engine}: {e}")
+        return []
+    return [
+        {"title": r.get("title", ""), "href": r["href"], "snippet": r.get("body", "")}
+        for r in found
+        if r.get("href", "").startswith(("http://", "https://"))  # Some give broken links.
+    ]
+
+
+def _search_wikipedia(query: str, max_results: int) -> List[Dict[str, str]]:
+    """Wikipedia's own search, which is open to programs."""
+    try:
+        reply = requests.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={"action": "query", "list": "search", "srsearch": query,
+                    "srlimit": max_results, "format": "json"},
+            headers={"User-Agent": web_pages.USER_AGENT},
+            timeout=DEFAULT_TIMEOUT,
+        )
+        reply.raise_for_status()
+        found = reply.json().get("query", {}).get("search", [])
+    except (requests.RequestException, ValueError) as e:
+        print(f"-> wikipedia: {type(e).__name__}")
+        return []
+    return [
+        {
+            "title": f"{r['title']} - Wikipedia",
+            "href": "https://en.wikipedia.org/wiki/" + quote(r["title"].replace(" ", "_")),
+            "snippet": BeautifulSoup(r.get("snippet", ""), "html.parser").get_text(),
         }
+        for r in found
+    ]
+
+
+def search_web(query: str, max_results: int = 10) -> Tuple[List[Dict[str, str]], str]:
+    """
+    Search with the first engine that answers. Returns the results and its name.
+    The engines often refuse programs, so one that gives nothing is left alone
+    for a while: asking again straight away only makes them refuse for longer.
+    """
+    for engine in SEARCH_ENGINES:
+        if time.monotonic() < _engine_paused_until.get(engine, 0):
+            continue
+        results = _search_engine(engine, query, max_results)
+        if results:
+            return results, engine
+        _engine_paused_until[engine] = time.monotonic() + ENGINE_PAUSE
+    return _search_wikipedia(query, max_results), "wikipedia"
 
 
 @mcp.tool(annotations=READ_ONLY)
 def extract_relevant_content(
-    url: str, query: str, max_chars: int = MAX_EXTRACT_CHARS
+    url: str,
+    query: Annotated[str, Field(description="What to look for on the page")],
+    max_chars: Annotated[int, Field(description="Most characters to return")] = MAX_EXTRACT_CHARS,
 ) -> Dict[str, Any]:
-    """
-    Scrapes a webpage and extracts the most relevant sentences based on a query.
-    Optimized to reduce memory footprint.
-    """
+    """Get only the sentences of a web page that match a query. Use web_fetch to read the page itself."""
     print(f"-> Extracting content from '{url}'")
     try:
         _enforce_request_delay(url)
@@ -145,11 +217,9 @@ def extract_relevant_content(
 
         full_text = " ".join(soup.stripped_strings)
         if not full_text:
-            return {"url": url, "content": "No text content found."}
+            return {"error": "The page has no readable text; it may need JavaScript to load."}
 
-        # Early truncation to save memory
-        if len(full_text) > max_chars * 3:
-            full_text = full_text[: max_chars * 3]
+        full_text = full_text[:MAX_PAGE_CHARS]
 
         sentences = nltk.sent_tokenize(full_text)
         query_words = set(word.lower() for word in query.split())
@@ -187,6 +257,8 @@ def extract_relevant_content(
         for index in sorted_indices:
             next_sentence = final_sentences[index]
             if len(final_text) + len(next_sentence) + 1 > max_chars:
+                if not final_text:  # Text without full stops is one long sentence.
+                    final_text = next_sentence[:max_chars]
                 break
             final_text += next_sentence + " "
 
@@ -201,26 +273,20 @@ def extract_relevant_content(
 @mcp.tool(annotations=READ_ONLY)
 def web_fetch(
     url: str,
-    format: Literal["markdown", "text", "html"] = "markdown",
-    start: int = 0,
-    max_chars: int = 2000,
-    refresh: bool = False,
+    format: Annotated[
+        Literal["markdown", "text", "html"], Field(description="'html' is cleaned up as well")
+    ] = "markdown",
+    start: Annotated[int, Field(description="Character to start reading from")] = 0,
+    max_chars: Annotated[int, Field(description="Characters to return, 200-4000")] = 2000,
+    refresh: Annotated[bool, Field(description="Download again instead of using the saved copy")] = False,
 ) -> Dict[str, Any]:
     """
-    Fetch a web page without menus, scripts and other clutter. Use this to read a page
-    in full; use extract_relevant_content for a quick answer from it.
-    The whole page is saved to a file and only one part is returned at a time.
-    To read more, call this again with the same url and format and 'start' set to
-    'next_start' or to the start of a section. The saved file also works with read_file.
-    Args:
-    - url (str, required): Address of the page.
-    - format (str, optional): 'markdown' (default), 'text' or 'html' (cleaned HTML).
-    - start (int, optional): Character to start reading from (default: 0).
-    - max_chars (int, optional): Characters to return, 200-4000 (default: 2000).
-    - refresh (bool, optional): Download again instead of using the saved copy.
-    Returns: Dict with 'content', 'next_start' (null at the end), 'total_chars', 'file',
-      'expires' (when the file is deleted), and on the first part of a markdown page
-      'sections' (headings and where they start).
+    Read a web page without menus, scripts and other clutter. Use extract_relevant_content
+    for a quick answer from it.
+    The whole page is saved to 'file' until 'expires', and only one part is returned.
+    To read more, call this again with the same url and format, and 'start' set to
+    'next_start' (null at the end) or to the start of one of the 'sections'.
+    read_file can open the saved file too.
     """
     try:
         file, text = web_pages.get_page(url, format, refresh)
@@ -233,7 +299,7 @@ def web_fetch(
             "start": start,
             "next_start": end if end < len(text) else None,
             "total_chars": len(text),
-            "file": str(file),
+            "file": file.as_posix(),
             "expires": datetime.fromtimestamp(expires).strftime("%Y-%m-%d %H:%M"),
         }
         if format == "markdown" and start == 0 and end < len(text):
@@ -248,57 +314,43 @@ def web_fetch(
 @mcp.tool(annotations=READ_ONLY)
 def web_search(
     query: str,
-    max_results: int = 3,
-    max_chars: int = MAX_ANSWER_CHARS,
+    max_results: Annotated[int, Field(description="1-5")] = 3,
+    max_chars: Annotated[int, Field(description="Length of the answer, 200-1200")] = MAX_ANSWER_CHARS,
 ) -> Dict[str, Any]:
-    """
-    Search the web, scrape top results, and synthesize an extractive answer.
-    Optimized with strict bounds to minimize LLM context length.
-
-    Returns:
-      {
-        "query": query,
-        "answer": "<synthesized summary>",
-        "sources": [{"title": ..., "href": ..., "excerpt": ...}, ...]
-      }
-    """
+    """Search the web. Returns an 'answer' made of quotes from the results, and the 'sources' to cite or to read with web_fetch."""
     max_results = max(1, min(int(max_results), 5))
     max_chars = max(200, min(int(max_chars), 1200))
     print(f"-> web_search: '{query}' (max_results={max_results}, max_chars={max_chars})")
     try:
-        search_results = search_web(query=query, max_results=max_results)
-        if "error" in search_results:
-            return {"error": search_results["error"]}
-
-        results = search_results.get("results", [])
+        results, engine = search_web(query=query, max_results=max_results)
         if not results:
-            return {"query": query, "answer": "", "sources": []}
+            return {
+                "error": "The search engines are refusing automatic searches right now, and Wikipedia "
+                "has nothing on this. Tell the user the search didn't work. If you know a page that "
+                "has the answer, read it with web_fetch."
+            }
 
-        # Collect sentences from scraped content
+        # Read the pages at the same time, so a slow one doesn't hold up the rest.
+        with ThreadPoolExecutor(max_workers=len(results)) as pool:
+            pages = list(pool.map(
+                lambda r: {"content": r["text"]} if r.get("text") else extract_relevant_content(
+                    url=r["href"], query=query, max_chars=MAX_EXTRACT_CHARS
+                ),
+                results,
+            ))
+
+        # Collect sentences from the pages, or from the search result when a page can't be read.
         corpus_sentences: List[Tuple[str, str, int, int]] = []
         # Format: (url, sentence_text, sentence_index, result_rank)
 
-        for rank, res in enumerate(results):
-            url = res.get("href") or ""
-            if not url:
-                continue
-
-            extracted = extract_relevant_content(
-                url=url, query=query, max_chars=MAX_EXTRACT_CHARS
-            )
-            if "error" in extracted:
-                continue
-
-            excerpt = extracted.get("content", "")
-            sentences = nltk.sent_tokenize(excerpt)
+        for rank, (res, page) in enumerate(zip(results, pages)):
+            text = page.get("content") or res["snippet"]
+            sentences = nltk.sent_tokenize(text)
 
             # Limit sentences per source
             for idx, sent in enumerate(sentences[:20]):  # Increased from 10 per source
                 if len(sent) > 20:  # Skip short sentences
-                    corpus_sentences.append((url, sent, idx, rank))
-
-        if not corpus_sentences:
-            return {"query": query, "answer": "", "sources": []}
+                    corpus_sentences.append((res["href"], sent, idx, rank))
 
         # Build IDF for scoring
         N = len(corpus_sentences)
@@ -367,7 +419,10 @@ def web_search(
 
         for avg_score, group_rank, url, sents in groups:
             for s in sents:
-                if len(final_text) + len(s) + 2 > max_chars:
+                room = max_chars - len(final_text) - 2
+                if len(s) > room:
+                    if room > 100:  # Text without full stops is one long sentence.
+                        final_text += s[:room].strip() + "..."
                     break
                 final_text += s.strip() + " "
 
@@ -379,25 +434,25 @@ def web_search(
 
         final_text = final_text.strip()
 
-        # Build compact sources with increased excerpt length
-        sources_out = []
-        for url in used_urls:
-            match = next((r for r in results if r.get("href") == url), None)
-            title = match.get("title", url[:50]) if match else url[:50]
+        # List every result, best first, so the agent can open any of them.
+        sources_out = [
+            {
+                "title": res["title"] or res["href"][:50],
+                "href": res["href"],
+                "excerpt": res["snippet"][:MAX_EXCERPT_PER_SOURCE]
+                + ("..." if len(res["snippet"]) > MAX_EXCERPT_PER_SOURCE else ""),
+                **({"published": res["published"]} if res.get("published", "")[:1].isdigit() else {}),
+            }
+            for res in sorted(results, key=lambda r: r["href"] not in used_urls)
+        ]
 
-            # Use snippet from search results plus a bit more if available
-            snippet = match.get("snippet", "")[:MAX_EXCERPT_PER_SOURCE] if match else ""
-
-            sources_out.append(
-                {
-                    "title": title,
-                    "href": url,
-                    "excerpt": snippet
-                    + ("..." if len(snippet) >= MAX_EXCERPT_PER_SOURCE else ""),
-                }
+        output = {"query": query, "answer": final_text, "sources": sources_out}
+        if engine == "wikipedia":
+            output["note"] = (
+                "Other search engines refused, so these results are from Wikipedia only. If they "
+                "don't answer the question, say that the search didn't work instead of guessing."
             )
-
-        return {"query": query, "answer": final_text, "sources": sources_out}
+        return output
 
     except Exception as e:
         return {"error": f"web_search failed: {str(e)}"}

@@ -22,8 +22,8 @@ class FileIndexTest(unittest.TestCase):
         for patch in (
             mock.patch.object(database, "db", db),
             mock.patch.object(database, "chroma_coll", self.vectors),
-            mock.patch.object(files, "safe_path", lambda p, removing=False: Path(p)),
-            mock.patch.object(files, "safe_paths", lambda p, removing=False: [Path(x) for x in ([p] if isinstance(p, str) else p)]),
+            mock.patch.object(files, "safe_path", lambda p, **_: Path(p)),
+            mock.patch.object(files, "safe_paths", lambda p, **_: [Path(x) for x in ([p] if isinstance(p, str) else p)]),
         ):
             patch.start()
             self.addCleanup(patch.stop)
@@ -114,6 +114,17 @@ class FileIndexTest(unittest.TestCase):
         self.assertEqual(sorted(Path(p).as_posix() for p in found.get("results", [])), ["a.txt", "day/b.txt"], found)
         found = files.search_files(self.path("trip"), recursive=False)
         self.assertEqual(found.get("results"), ["a.txt"], found)
+        found = files.search_files(self.path("trip"), full_path=True)
+        self.assertIn((self.base / "trip/day/b.txt").as_posix(), found["results"])
+
+    def test_deleted_files_are_not_found(self):
+        for number in range(5):
+            self.add(f"trip/{number}.txt")
+        (self.base / "trip/0.txt").unlink()  # Outside the app, so the index still has it.
+        found = files.search_files(self.path("trip"), page_size=2)
+        self.assertEqual((found["results"], found["total_matches"], found["total_pages"]), (["1.txt", "2.txt"], 4, 2))
+        found = files.search_files(self.path("trip"), page_size=2, page=2)
+        self.assertEqual((found["results"], found["has_more"]), (["3.txt", "4.txt"], False))
 
 
 if __name__ == "__main__":

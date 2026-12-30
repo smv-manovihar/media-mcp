@@ -1,19 +1,22 @@
 """Sidebar page for switching MCP servers on and off and adding new ones."""
+import re
 from urllib.parse import urlsplit
 
 import streamlit as st
 
-from client.mcp_hub import McpHub
+from client.mcp_hub import McpHub, ServerStatus
+from components.tool_calls import tool_title
 from config.mcp_servers import (
+    MAX_DESCRIPTION,
     McpConfigError,
     ServerConfig,
     add_servers,
+    edit_server,
     load_servers,
-    parse_server,
-    parse_servers_json,
     remove_server,
     update_server,
 )
+from config.server_input import read_server_input
 from servers.registry import BUILTIN_SERVERS
 
 
@@ -24,19 +27,29 @@ def render_mcp_settings(hub: McpHub) -> None:
     except McpConfigError as error:
         st.error(f"The server settings can't be used, so every server is off.\n\n{error}")
         return
+    if "mcp_error" in st.session_state:
+        st.error(st.session_state.pop("mcp_error"))
+
+    st.markdown("**Added by you**")
+    added = [s for s in servers if not s.is_builtin]
+    if not added:
+        st.caption("Nothing yet. Connect other services, such as your calendar or notes.")
+    if st.button("Add a server", key="mcp_add", icon=":material/add:", width="stretch"):
+        for key in ("mcp_pending", "mcp_problem"):
+            st.session_state.pop(key, None)
+        _add_dialog(hub)
+    for server in added:
+        _render_server(hub, server)
 
     st.markdown("**Built-in**")
     for server in servers:
         if server.is_builtin:
             _render_server(hub, server)
 
-    st.markdown("**Added by you**")
-    added = [s for s in servers if not s.is_builtin]
-    for server in added:
-        _render_server(hub, server)
-    if not added:
-        st.caption("None yet.")
-    _render_add_form()
+
+def _plain(text: str) -> str:
+    """Text that Streamlit shows as it is, instead of reading it as Markdown."""
+    return re.sub(r"([\\`*_{}\[\]()<>#+!$:~|-])", r"\\\1", text)
 
 
 def _save(action, *args, **kwargs) -> None:
@@ -49,137 +62,168 @@ def _save(action, *args, **kwargs) -> None:
 
 def _render_server(hub: McpHub, server: ServerConfig) -> None:
     builtin = BUILTIN_SERVERS.get(server.id)
-    status = hub.status(server.id) if server.enabled else None
-    toggle_key, tools_key = f"mcp_on_{server.id}", f"mcp_tools_{server.id}"
+    toggle_key = f"mcp_on_{server.id}"
 
     with st.container(border=True, key=f"mcp_server_{server.id}"):
-        st.toggle(
-            builtin.title if builtin else f"🔌 {server.id}",
-            value=server.enabled,
-            key=toggle_key,
-            on_change=lambda: _save(
-                update_server, server.id, enabled=st.session_state[toggle_key]
-            ),
-        )
-        if builtin:
-            st.caption(builtin.description)
-        elif server.url:
+        with st.container(horizontal=True, vertical_alignment="center", key=f"mcp_head_{server.id}"):
+            st.toggle(
+                builtin.title if builtin else _plain(server.label),
+                value=server.enabled,
+                key=toggle_key,
+                width="stretch",
+                on_change=lambda: _save(
+                    update_server, server.id, enabled=st.session_state[toggle_key]
+                ),
+            )
+            if not builtin:
+                if st.button("", key=f"mcp_edit_{server.id}", icon=":material/edit:", type="tertiary", help="Edit"):
+                    _edit_dialog(server)
+                if st.button("", key=f"mcp_remove_{server.id}", icon=":material/delete:", type="tertiary", help="Remove"):
+                    _remove_dialog(server)
+
+        description = builtin.description if builtin else _plain(server.description)
+        if description:
+            st.caption(description)
+        if server.url:
             # Leave out the query, which can hold a key.
             parts = urlsplit(server.url)
-            st.caption(f"`{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}`")
-        else:
-            st.caption(f"Runs `{server.command}` on this computer")
+            st.caption(f":material/link: `{parts.netloc.rpartition('@')[2]}{parts.path.rstrip('/')}`")
+        elif server.command:
+            program = re.split(r"[\\/]", server.command)[-1]
+            st.caption(f":material/terminal: Runs `{program}` on this computer")
 
-        if status and status.connected:
-            off = [t.name for t in status.tools if t.name in server.disabled_tools]
-            label = f"✅ {len(status.tools) - len(off)} of {len(status.tools)} tools on"
-            # The key keeps it open when the count in the label changes.
-            with st.expander(label, key=f"mcp_tool_list_{server.id}"):
-                changes = {t.name for t in status.tools if not t.read_only}
-                st.pills(
-                    "Tools",
-                    options=[t.name for t in status.tools],
-                    default=[t.name for t in status.tools if t.name not in off],
-                    selection_mode="multi",
-                    format_func=lambda name: f"✏️ {name}" if name in changes else name,
-                    key=tools_key,
-                    label_visibility="collapsed",
-                    on_change=lambda: _save(
-                        update_server,
-                        server.id,
-                        disabled_tools=[
-                            t.name for t in status.tools
-                            if t.name not in st.session_state[tools_key]
-                        ],
-                    ),
-                )
-                st.caption("Click a tool to switch it on or off. ✏️ can change things.")
-                if status.url:
-                    st.caption(f"Running at `{status.url}`")
-        elif status:
-            st.error("Couldn't connect")
+        if server.enabled:
+            _render_status(hub, server, hub.status(server.id))
+
+
+def _render_status(hub: McpHub, server: ServerConfig, status: ServerStatus) -> None:
+    if status is None:
+        st.caption(":material/hourglass_top: Connecting…")
+    elif status.connected:
+        _render_tools(server, status)
+    else:
+        with st.expander(":red[:material/error: Couldn't connect]", expanded=True):
             st.code(status.error, language=None, wrap_lines=True)
-            if st.button("Try again", key=f"mcp_retry_{server.id}", width="stretch"):
+            if st.button("Try again", key=f"mcp_retry_{server.id}", icon=":material/refresh:", width="stretch"):
                 hub.reconnect(server.id)
                 st.rerun()
-        elif server.enabled:
-            st.caption("⏳ Connecting…")
-
-        if not builtin:
-            st.button(
-                "Remove",
-                key=f"mcp_remove_{server.id}",
-                width="stretch",
-                on_click=_save,
-                args=(remove_server, server.id),
-            )
 
 
-def _lines(text: str, separator: str, what: str) -> dict:
-    """Read "name<separator>value" lines into a dict."""
-    pairs = {}
-    for line in filter(None, map(str.strip, text.splitlines())):
-        name, found, value = line.partition(separator)
-        if not found or not name.strip():
-            raise McpConfigError(f"Write each {what} as name{separator}value")
-        pairs[name.strip()] = value.strip()
-    return pairs
+def _render_tools(server: ServerConfig, status: ServerStatus) -> None:
+    names = [t.name for t in status.tools]
+    on = [name for name in names if name not in server.disabled_tools]
+    groups = {
+        "Only look": [t.name for t in status.tools if t.read_only],
+        "Can change things": [t.name for t in status.tools if not t.read_only],
+    }
+    keys = {group: f"mcp_tools_{server.id}_{i}" for i, group in enumerate(groups)}
+
+    def save_choice():
+        chosen = {name for group in groups if groups[group] for name in st.session_state[keys[group]]}
+        _save(update_server, server.id, disabled_tools=[name for name in names if name not in chosen])
+
+    label = f":green[:material/check_circle:] {len(on)} of {len(names)} tool{'s' if len(names) != 1 else ''} on"
+    # The key keeps it open when the count in the label changes.
+    with st.expander(label, key=f"mcp_tool_list_{server.id}"):
+        st.caption("Click a tool to switch it on or off.")
+        for group, tools in groups.items():
+            if tools:
+                st.pills(
+                    group,
+                    options=tools,
+                    default=[name for name in tools if name in on],
+                    selection_mode="multi",
+                    format_func=tool_title,
+                    key=keys[group],
+                    on_change=save_choice,
+                )
+        if status.url:
+            st.caption(f"Running at `{status.url}`")
 
 
-def _render_add_form() -> None:
-    if "mcp_error" in st.session_state:
-        st.error(st.session_state.pop("mcp_error"))
+def _description_input(value: str = "") -> str:
+    return st.text_input(
+        "What it's for (optional)", value=value, max_chars=MAX_DESCRIPTION, autocomplete="off",
+        placeholder="e.g. my work calendar",
+        help="Tells the assistant when to use this server.",
+    )
 
-    with st.expander("➕ Add a server"):
-        kind = st.segmented_control(
-            "Type", ["URL", "Command", "JSON"], default="URL",
-            key="mcp_add_kind", label_visibility="collapsed", required=True,
+
+@st.dialog("Edit server")
+def _edit_dialog(server: ServerConfig) -> None:
+    with st.form("mcp_edit_form", border=False):
+        name = st.text_input("Name", value=server.label, autocomplete="off")
+        description = _description_input(server.description)
+        if not st.form_submit_button("Save", type="primary"):
+            return
+    try:
+        edit_server(server.id, name, description)
+    except (McpConfigError, OSError) as error:
+        st.error(str(error))
+        return
+    st.rerun()
+
+
+@st.dialog("Remove server?")
+def _remove_dialog(server: ServerConfig) -> None:
+    st.markdown(f"**{_plain(server.label)}** and any keys saved for it will be deleted from MediaMCP.")
+    with st.container(horizontal=True):
+        if st.button("Remove", type="primary", key="mcp_remove_yes"):
+            _save(remove_server, server.id)
+            st.rerun()
+        if st.button("Cancel", key="mcp_remove_no"):
+            st.rerun()
+
+
+@st.dialog("Add a server", width="medium")
+def _add_dialog(hub: McpHub) -> None:
+    state = st.session_state
+    with st.form("mcp_add_form", border=False, enter_to_submit=False):
+        text = st.text_area(
+            "Address, command or JSON", height=110,
+            placeholder="https://example.com/mcp\nnpx -y some-mcp-server\n{\"mcpServers\": {…}}",
+            help="Copy one of these from the server's setup instructions.",
         )
-        with st.form("mcp_add_form", border=False):
-            if kind == "JSON":
-                text = st.text_area(
-                    "Settings", height=180,
-                    placeholder='{"mcpServers": {"name": {"url": "https://…"}}}',
-                    help="The mcpServers block from a server's setup instructions.",
-                )
-            else:
-                name = st.text_input("Name", autocomplete="off")
-            if kind == "URL":
-                url = st.text_input(
-                    "Address", placeholder="https://example.com/mcp", autocomplete="off"
-                )
-                headers = st.text_area(
-                    "Headers (optional)", placeholder="Authorization: Bearer …", height=80,
-                    help="One per line.",
-                )
-            elif kind == "Command":
-                command = st.text_input("Command", placeholder="npx", autocomplete="off")
-                arguments = st.text_area(
-                    "Arguments (optional)", placeholder="-y\nsome-mcp-server", height=80,
-                    help="One per line.",
-                )
-                env = st.text_area(
-                    "Environment variables (optional)", placeholder="API_KEY=…", height=80,
-                    help="One per line.",
-                )
-            if kind != "URL":
-                st.caption("⚠️ Commands run on your computer. Only add servers you trust.")
+        name = st.text_input("Name (optional)", autocomplete="off", placeholder="Made from the address if empty")
+        description = _description_input()
+        with st.expander("Keys and passwords", icon=":material/key:"):
+            secrets = st.text_area(
+                "Headers or environment variables", height=80,
+                placeholder="Authorization: Bearer …\nAPI_KEY=…",
+                help="One per line. Headers for an address, variables for a command.",
+            )
+        st.caption(":material/warning: Commands run on your computer. Only add servers you trust.")
+        submitted = st.form_submit_button("Connect", type="primary", width="stretch")
 
-            if not st.form_submit_button("Add", width="stretch", type="primary"):
-                return
-            try:
-                if kind == "JSON":
-                    new = parse_servers_json(text)
-                elif kind == "URL":
-                    data = {"url": url, "headers": _lines(headers, ":", "header")}
-                    new = [parse_server(name, data)]
-                else:
-                    arguments = [a.strip() for a in arguments.splitlines() if a.strip()]
-                    data = {"command": command, "args": arguments,
-                            "env": _lines(env, "=", "variable")}
-                    new = [parse_server(name, data)]
-                add_servers(new)
-            except (McpConfigError, OSError) as error:
-                st.error(str(error))
-                return
-        st.rerun()
+    if submitted:
+        state.pop("mcp_pending", None)
+        try:
+            new = read_server_input(text, name, description, secrets)
+            add_servers(new, check_only=True)
+        except (McpConfigError, OSError) as error:
+            st.error(str(error))
+            return
+        with st.spinner("Connecting… The first time can take a minute."):
+            found = [hub.check(server) for server in new]
+        problems = [f"{s.label}: {f.error}" for s, f in zip(new, found) if not f.connected]
+        if not problems:
+            count = sum(len(f.tools) for f in found)
+            _add(new, f"Connected {', '.join(_plain(s.label) for s in new)}: {count} tool{'s' if count != 1 else ''}")
+            return
+        state.mcp_pending, state.mcp_problem = new, "\n\n".join(problems)
+
+    if "mcp_pending" in state:
+        st.error("Couldn't connect, so nothing was added. Check what you pasted and try again.")
+        st.code(state.mcp_problem, language=None, wrap_lines=True)
+        if st.button("Add it anyway", key="mcp_add_anyway"):
+            _add(state.pop("mcp_pending"), "Added. You can try to connect again on its card.")
+
+
+def _add(servers, message: str) -> None:
+    try:
+        add_servers(servers)
+    except (McpConfigError, OSError) as error:
+        st.error(str(error))
+        return
+    st.toast(message, icon=":material/check_circle:")
+    st.rerun()

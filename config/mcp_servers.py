@@ -10,7 +10,8 @@ Which MCP servers the assistant uses, stored in config/mcp_servers.json.
     }
 
 "mcpServers" uses the layout other MCP clients use, so entries can be copied
-between them. MediaMCP adds two optional keys: "enabled" and "disabled_tools".
+between them. MediaMCP adds three optional keys: "enabled",
+"disabled_tools" and "description".
 """
 import json
 import os
@@ -24,6 +25,7 @@ from config.settings import CONFIG_DIR
 from servers.registry import BUILTIN_SERVERS
 
 MCP_CONFIG_PATH = CONFIG_DIR / "mcp_servers.json"
+MAX_DESCRIPTION = 150  # Characters. It is sent to the model with every message.
 
 
 class McpConfigError(ValueError):
@@ -43,6 +45,13 @@ class ServerConfig:
     args: List[str] = field(default_factory=list)
     env: Dict[str, str] = field(default_factory=dict)
     cwd: str = ""
+    # The name as the user wrote it. The id is made from it for use in tool names.
+    name: str = ""
+    description: str = ""  # What the user says it is for. Shown to the assistant too.
+
+    @property
+    def label(self) -> str:
+        return self.name or self.id
 
     @property
     def is_builtin(self) -> bool:
@@ -68,6 +77,8 @@ class ServerConfig:
                 data["env"] = self.env
             if self.cwd:
                 data["cwd"] = self.cwd
+        if self.description:
+            data["description"] = self.description
         data["enabled"] = self.enabled
         if self.disabled_tools:
             data["disabled_tools"] = self.disabled_tools
@@ -95,6 +106,7 @@ def _string_list(value, what: str) -> List[str]:
 
 def parse_server(name: str, data: dict) -> ServerConfig:
     """Check one "mcpServers" entry and turn it into a ServerConfig."""
+    name = " ".join(name.split())[:50]
     server_id = make_server_id(name)
     if not server_id:
         raise McpConfigError("Give the server a name with letters or numbers")
@@ -127,6 +139,8 @@ def parse_server(name: str, data: dict) -> ServerConfig:
         args=_string_list(data.get("args") or [], "Arguments"),
         env=_strings(data.get("env") or {}, "Environment variables"),
         cwd=str(data.get("cwd") or ""),
+        name=name,
+        description=" ".join(str(data.get("description") or "").split())[:MAX_DESCRIPTION],
     )
 
 
@@ -137,7 +151,7 @@ def parse_servers_json(text: str) -> List[ServerConfig]:
     except ValueError as error:
         raise McpConfigError(f"This isn't valid JSON: {error}") from None
     if isinstance(data, dict):
-        data = data.get("mcpServers", data)
+        data = data.get("mcpServers") or data.get("servers") or data  # VS Code says "servers".
     if not isinstance(data, dict) or not data:
         raise McpConfigError('Expected {"mcpServers": {"name": {...}}}')
     if "url" in data or "command" in data:
@@ -184,24 +198,39 @@ def save_servers(servers: List[ServerConfig], path: Path = MCP_CONFIG_PATH) -> N
     """Write the file in one step, so a crash can't leave it half written."""
     data = {
         "builtin": {s.id: s.to_dict() for s in servers if s.is_builtin},
-        "mcpServers": {s.id: s.to_dict() for s in servers if not s.is_builtin},
+        "mcpServers": {s.label: s.to_dict() for s in servers if not s.is_builtin},
     }
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(data, indent=2), encoding="utf-8")
     os.replace(temp, path)
 
 
-def add_servers(new: List[ServerConfig], path: Path = MCP_CONFIG_PATH) -> None:
+def add_servers(new: List[ServerConfig], path: Path = MCP_CONFIG_PATH, check_only: bool = False) -> None:
+    """Save new servers. With check_only, just raise the error that this would give."""
     servers = load_servers(path)
     taken = {s.id for s in servers}
     for server in new:
         if server.id in taken:
-            raise McpConfigError(f"There is already a server called '{server.id}'")
-    save_servers(servers + new, path)
+            raise McpConfigError(f"There is already a server called '{server.label}', or one with almost the same name")
+    if not check_only:
+        save_servers(servers + new, path)
 
 
 def remove_server(server_id: str, path: Path = MCP_CONFIG_PATH) -> None:
     save_servers([s for s in load_servers(path) if s.is_builtin or s.id != server_id], path)
+
+
+def edit_server(server_id: str, name: str, description: str, path: Path = MCP_CONFIG_PATH) -> None:
+    """Change the name and description of a server the user added."""
+    servers = load_servers(path)
+    for i, server in enumerate(servers):
+        if server.id == server_id and not server.is_builtin:
+            edited = parse_server(name, {**server.to_dict(), "description": description})
+            if any(s.id == edited.id for s in servers if s is not server):
+                raise McpConfigError(f"There is already a server called '{edited.label}', or one with almost the same name")
+            servers[i] = edited
+            save_servers(servers, path)
+            return
 
 
 def update_server(server_id: str, path: Path = MCP_CONFIG_PATH, **changes) -> None:

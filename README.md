@@ -10,13 +10,16 @@ Your library is indexed right on your machine for fast, private search. The LLM 
 
 ### 💬 Conversational Media Chat
   - Chat with your media library in plain language, no commands or syntax to learn
-  - Past conversations are saved and searchable on your device
-  - See the assistant's reasoning and which actions it took, step by step
-  - Token usage shown for transparency on every reply
-  - Attach files in chat, images preview inline, videos play inline
-  - Duplicate uploads are detected automatically
+  - Past conversations are saved and searchable on your device. The app opens in a new chat, and reloading the page keeps the one you're in
+  - The assistant names each chat, and you can rename it or ask for a new name
+  - See the assistant's reasoning and which actions it took, step by step: what each tool was given, what it returned, and whether it failed
+  - If an answer fails, try again with one click
+  - Token usage shown for transparency on every reply, including how much the provider could reuse from earlier messages
+  - Attach one or more files to a message: each one is a compact card. A click shows a photo or plays a video over the chat, and opens other files
+  - Attached files are used where they already are on your computer, not copied. Only ones without an original, like pasted screenshots, are saved, until you delete the chat
   - Results show image grids with links to open or reveal files on your computer
   - Custom instructions and creativity control for the assistant
+  - Use it from your phone or another computer on your network, if you allow it
 
 ### 🔎 Semantic Image Search
   - Find photos by describing them, e.g. *"sunset photos"*
@@ -28,8 +31,9 @@ Your library is indexed right on your machine for fast, private search. The LLM 
   - Browse, search, and get info about files and folders by asking in chat
   - Create folders, read documents, copy, move, rename, and delete files
   - Works only inside folders you explicitly allow, for safety
+  - Two ways to use a file from anywhere else, both read-only: attach it, which lets the assistant read it in that chat, or write its full path in a message and choose whether to allow it once or for that chat
   - Reads common formats: PDFs, Word, Excel, PowerPoint, CSV, notebooks, archives, and code/text files
-  - Detects and cleans up duplicate uploads
+  - Cleans up identical copies in a folder when you ask
   - Exports your photo metadata to a spreadsheet file with filters
 
 ### 🖼️ Smart Media Indexing
@@ -42,16 +46,20 @@ Your library is indexed right on your machine for fast, private search. The LLM 
 ### 🌐 Web Search
   - Ask questions that need current or web knowledge
   - Get summarized answers with source links
-  - Can read and summarize the content of a web page
+  - Can read and summarize the content of a web page, which is kept for a day
+  - Searches go to [Exa](https://exa.ai), which needs no key up to a limit, then to other search engines and Wikipedia
 
 ### 🔌 Works With Your Choice of AI Provider
   - Supports OpenAI, Anthropic, Google, Groq, OpenRouter, local Ollama, or any compatible provider
+  - A guide in the app helps you connect the first one, starting with the free options
   - Switch providers and models from the sidebar, with automatic model listing
+  - Set the context length for local Ollama models, to fit your computer's memory
   - Optional separate vision model for richer photo descriptions, otherwise photo analysis stays fully local
 
 ### 🔒 Privacy-First, With One Trade-off
   - Indexing, photo analysis, file operations, and chat history all stay on your device
   - Your chat text is sent to your chosen AI provider, along with any file content the assistant reads to answer you and any photo sent for a Visual AI description
+  - If a photo has a GPS position, that position is sent to [OpenStreetMap](https://www.openstreetmap.org) to look up the city and country
   - For fully offline chat, use a local provider such as Ollama
   - For better privacy, use self hosted and local models so your content stays on your own machine
 
@@ -62,10 +70,11 @@ Your library is indexed right on your machine for fast, private search. The LLM 
 ## Limitations ⚠️
 
   - Images only for content search, videos and audio can be managed and previewed but are not indexed by content, with no keyframe or scene detection
-  - Slow initial scan, large libraries take time to index on first run, use local disk space for the index, and run faster with a GPU
-  - Internet only needed for cloud AI providers, web search, and location name lookups, local hosting works fully offline
+  - Slow initial scan, large libraries take time to index on first run, use local disk space for the index, and run faster with a GPU. Photo search also downloads its model once, about 800 MB
+  - Internet needed for cloud AI providers, web search, location name lookups, and the first downloads. After those, a local provider works offline
   - Text-based document reading, scanned files without selectable text, handwritten notes, and complex layouts may not read well
-  - Single local user, chat history and indexes live on your machine, with no multi-user or cloud sync
+  - Long chats are shortened, only the last 10 to 15 messages are sent to the AI, so it can forget what came before
+  - Single local user, chat history and indexes live on your machine, with no accounts, password, or cloud sync. Everyone who can open the app sees the same chats
   - AI-dependent accuracy, search results and file actions follow the model's interpretation, so complex requests may need rephrasing or confirmation
 
 -----
@@ -86,17 +95,19 @@ MediaMCP uses a hybrid model that balances privacy and power:
 
 #### ✅ **Implemented**
 
-  - 🗂️ **File operations by chat**: browse, create, read, copy, move, rename, delete, upload deduplication, metadata export
+  - 🗂️ **File operations by chat**: browse, create, read, copy, move, rename, delete, duplicate cleanup, metadata export
   - 🔄 **Incremental media scanning**: detects new, updated, moved, or removed files in the background
   - 🔎 **Photo search**: search by description, by similar photo, or by camera/location filters
   - 🤖 **Conversational assistant**: explains its reasoning, keeps chat history, supports attachments and custom instructions
   - 🌐 **Web search**: answers with summaries and source links
-  - 📸 **Photo details**: camera info, dates, and GPS-based location lookup
+  - 📸 **Photo and video details**: camera info, dates, GPS-based location lookup, plus length, resolution, and codecs for videos
   - 📄 **Document reading**: PDFs, office files, spreadsheets, presentations, notebooks, archives, and code/text
   - 🔌 **Multiple AI providers**: OpenAI, Anthropic, Google, Groq, OpenRouter, Ollama, or custom endpoints, with optional vision model
   - 🧩 **Modular MCP servers**: switch servers or single tools on and off, and add your own
   - 👀 **Direct image input**: attached images go straight to chat models that can see them
   - 📰 **Web page reading**: pages fetched as clean Markdown and cached for a day
+  - 📎 **Files used in place**: attached files are read where they are instead of being copied
+  - 📱 **Other devices**: optional access from your phone or another computer on your network
 
 #### 🔜 **In Progress & Future Goals**
 
@@ -138,23 +149,31 @@ uv sync
 
 ```bash
 uv run launch.py
-# or: streamlit run app.py
+# or: uv run streamlit run app.py
 ```
 
 The app starts its MCP servers itself, so there is nothing else to run.
 
 The **MediaMCP chat interface** will open in your browser at `http://localhost:8501`. 🎉
 
------
+#### Use it from your phone or another computer 📱
+
+Only this computer can open the app at first. To change that, open **📁 Folders → 📱 Other Devices** in the sidebar, turn it on, and open the address shown there on a device on the same network. If it doesn't load, check that your firewall allows it.
+
+> **⚠️ Important**: There is no password. While this is on, anyone on your network can read your chats, change the settings, and change or delete files in your allowed folders. Leave it off on networks you share with people you don't trust.
+
+Links that open a file or show it in its folder only work on the computer the app runs on. So does giving permission for files outside your allowed folders.
 
 ### 5\. Configure via UI / User Config ⚙️
 
 No `.env` file is required! All settings and credentials are managed directly through the user configuration file (`config/config.json`) and the application sidebar:
 
-1. **AI Provider & API Keys**: In the sidebar under **🔌 Provider & Credentials**, select your active provider (Google Gemini, Groq, OpenAI, Anthropic, OpenRouter, local Ollama, etc.) and enter your API key.
-2. **Model Selection**: Choose your preferred chat model from the dynamically loaded list.
-3. **Allowed Paths**: Add the local folders you want MediaMCP to access and index under **Allowed Directories**.
-4. **Visual AI (Optional)**: Configure an optional vision model under **Visual AI (Image Inspection)** for enhanced photo descriptions.
+1. **AI Provider & API Keys**: Without one, the chat page shows where to get a key, free options first, and lets you connect right there. You can also change it later under **🧠 AI → 🔌 Provider & Credentials**.
+2. **Model Selection**: Choose your chat model under **🧠 AI → 🧠 Model & Parameters**. The list comes from your provider.
+3. **Folders the assistant can use**: Add them under **📁 Folders → 📂 Allowed Paths**. The assistant can read, change and delete files there. **Scan Files** makes them findable by name.
+4. **Photos to search**: Add their folders under **📁 Folders → 🖼️ Media Index Paths**, then press **Save & Scan**. Photos can only be found by description after a scan.
+5. **Names to skip (Optional)**: Add files and folders that scans should leave out under **📁 Folders → 🚫 Excluded Names**.
+6. **Visual AI (Optional)**: Choose a vision model under **🧠 AI → 👁️ Visual AI** for richer photo descriptions.
 
 All choices and keys are saved locally in `config/config.json`.
 
@@ -167,11 +186,12 @@ Open **🔌 Tools** in the sidebar to choose what the assistant can use. Changes
 | Built-in server | What it does |
 | --- | --- |
 | 📂 Files | Browse, read, search and organise files in your allowed folders |
-| 🖼️ Images | Search photos by description, similarity or metadata, and inspect them |
+| 🖼️ Images | Search and inspect photos, and get the details of photos and videos |
 | 🌐 Web Search | Search the web and read pages |
 
   - **Switch a server on or off** with its toggle, or open its tool list to switch off single tools, e.g. `delete`.
-  - **Add your own** under **➕ Add a server**: a URL (streamable HTTP), a local command (stdio), or the `mcpServers` JSON from the server's instructions.
+  - **Add your own** under **➕ Add a server**: paste its URL (streamable HTTP or SSE), a local command (stdio), or the JSON from the server's instructions. It is tried out before it is added.
+  - Tools are listed in two groups: those that only look, and those that can change things.
 
 > **⚠️ Important**: A command you add runs on your computer with your permissions. Only add servers you trust.
 
@@ -180,11 +200,32 @@ Settings are saved in `config/mcp_servers.json`, which can hold keys and is igno
 **For developers**: each built-in server is one file in `servers/`, listed in `servers/registry.py`. To run one on its own, or use it from another MCP client:
 
 ```bash
-python -m servers files            # streamable HTTP at http://127.0.0.1:8101/mcp
-python -m servers files --stdio    # stdio, e.g. for Claude Desktop
+uv run python -m servers files            # streamable HTTP at http://127.0.0.1:8101/mcp
+uv run python -m servers files --stdio    # stdio, e.g. for Claude Desktop
 ```
 
-Run the tests with `python -m unittest discover -s tests`.
+Run the tests with `uv run python -m unittest discover -s tests`.
+
+| Folder | What is in it |
+| --- | --- |
+| `app.py`, `components/` | The pages, built with Streamlit |
+| `client/` | The assistant: its model, its instructions, and the connections to the MCP servers |
+| `servers/` | The built-in MCP servers, and what they may touch (`access.py`) |
+| `config/` | Settings and the setup of AI providers |
+| `utils/`, `helpers/` | Indexing, reading files, saved chats, and web pages |
+| `tests/` | The tests |
+
+These are made while the app runs, and git ignores them: `database/` (chats and the index), `models/` (the photo search model), `cache/` (web pages and pasted files) and `logs/` (output of servers you added).
+
+### 7\. Something Not Working? 🔧
+
+| What you see | What to do |
+| --- | --- |
+| "Access denied … outside the allowed folders" | Add the folder under **📁 Folders → 📂 Allowed Paths**, or attach the file |
+| A photo or file isn't found | Scan again: **Save & Scan** for photos, **Scan Files** for other files |
+| Ollama forgets things or can't use tools | Update Ollama, and set a longer context length under **🧠 AI → 🧠 Model & Parameters** |
+| "Rate limit exceeded" | Wait a minute, or choose another model or provider |
+| An added server doesn't connect | Its card under **🔌 Tools** shows why. Servers started by a command also write to `logs/` |
 
 -----
 

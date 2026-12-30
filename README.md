@@ -13,7 +13,7 @@ Your library is indexed right on your machine for fast, private search. The LLM 
   - Past conversations are saved and searchable on your device. The app opens in a new chat, and reloading the page keeps the one you're in
   - The assistant names each chat, and you can rename it or ask for a new name
   - See the assistant's reasoning and which actions it took, step by step: what each tool was given, what it returned, and whether it failed
-  - If an answer fails, try again with one click
+  - If an answer fails, **Retry** goes on from where it stopped, without repeating what is done. **Start over** answers from the beginning
   - Token usage shown for transparency on every reply, including how much the provider could reuse from earlier messages
   - Attach one or more files to a message: each one is a compact card. A click shows a photo or plays a video over the chat, and opens other files
   - Attached files are used where they already are on your computer, not copied. Only ones without an original, like pasted screenshots, are saved, until you delete the chat
@@ -30,7 +30,7 @@ Your library is indexed right on your machine for fast, private search. The LLM 
 ### 📂 Natural-Language File Management
   - Browse, search, and get info about files and folders by asking in chat
   - Create folders, read documents, copy, move, rename, and delete files
-  - Works only inside folders you explicitly allow, for safety
+  - Works only with the folders and files you explicitly allow, for safety
   - Two ways to use a file from anywhere else, both read-only: attach it, which lets the assistant read it in that chat, or write its full path in a message and choose whether to allow it once or for that chat
   - Reads common formats: PDFs, Word, Excel, PowerPoint, CSV, notebooks, archives, and code/text files
   - Cleans up identical copies in a folder when you ask
@@ -158,7 +158,7 @@ The **MediaMCP chat interface** will open in your browser at `http://localhost:8
 
 #### Use it from your phone or another computer 📱
 
-Only this computer can open the app at first. To change that, open **📁 Folders → 📱 Other Devices** in the sidebar, turn it on, and open the address shown there on a device on the same network. If it doesn't load, check that your firewall allows it.
+Only this computer can open the app at first. To change that, turn on **⚙️ Settings → 📱 Other devices can open MediaMCP** in the sidebar, and open the address shown there on a device on the same network. If it doesn't load, check that your firewall allows it.
 
 > **⚠️ Important**: There is no password. While this is on, anyone on your network can read your chats, change the settings, and change or delete files in your allowed folders. Leave it off on networks you share with people you don't trust.
 
@@ -170,9 +170,9 @@ No `.env` file is required! All settings and credentials are managed directly th
 
 1. **AI Provider & API Keys**: Without one, the chat page shows where to get a key, free options first, and lets you connect right there. You can also change it later under **🧠 AI → 🔌 Provider & Credentials**.
 2. **Model Selection**: Choose your chat model under **🧠 AI → 🧠 Model & Parameters**. The list comes from your provider.
-3. **Folders the assistant can use**: Add them under **📁 Folders → 📂 Allowed Paths**. The assistant can read, change and delete files there. **Scan Files** makes them findable by name.
-4. **Photos to search**: Add their folders under **📁 Folders → 🖼️ Media Index Paths**, then press **Save & Scan**. Photos can only be found by description after a scan.
-5. **Names to skip (Optional)**: Add files and folders that scans should leave out under **📁 Folders → 🚫 Excluded Names**.
+3. **Files the assistant can use**: Add whole folders or only certain files under **⚙️ Settings → 📂 Allowed Paths**. The assistant can read, change and delete them. **Scan Files** makes them findable by name.
+4. **Photos to search**: Add their folders, or single photos, under **⚙️ Settings → 🖼️ Media Index Paths**, then press **Save & Scan**. Photos can only be found by description after a scan.
+5. **Names to skip (Optional)**: Add files and folders that scans should leave out under **⚙️ Settings → 🚫 Excluded Names**.
 6. **Visual AI (Optional)**: Choose a vision model under **🧠 AI → 👁️ Visual AI** for richer photo descriptions.
 
 All choices and keys are saved locally in `config/config.json`.
@@ -221,7 +221,7 @@ These are made while the app runs, and git ignores them: `database/` (chats and 
 
 | What you see | What to do |
 | --- | --- |
-| "Access denied … outside the allowed folders" | Add the folder under **📁 Folders → 📂 Allowed Paths**, or attach the file |
+| "Access denied … outside the allowed folders" | Add the folder or file under **⚙️ Settings → 📂 Allowed Paths**, or attach the file |
 | A photo or file isn't found | Scan again: **Save & Scan** for photos, **Scan Files** for other files |
 | Ollama forgets things or can't use tools | Update Ollama, and set a longer context length under **🧠 AI → 🧠 Model & Parameters** |
 | "Rate limit exceeded" | Wait a minute, or choose another model or provider |

@@ -88,7 +88,7 @@ def safe_path(path: Union[str, Path], removing: bool = False, reading: bool = Fa
         if not temporary:
             raise PermissionError(
                 f"Access denied: {shown(real_path)} is outside the allowed folders. "
-                "Tell the user to add its folder in the sidebar under Folders > Allowed Paths, then ask again."
+                "Tell the user to add it or its folder in the sidebar under Settings > Allowed Paths, then ask again."
             ) from None
     if real_path.is_relative_to(_config_dir) or (
         removing and _config_dir.is_relative_to(real_path)

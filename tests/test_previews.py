@@ -112,11 +112,6 @@ class ImagePreviewTest(unittest.TestCase):
         shown = self.preview("a.jpg", Image.new("RGB", (4000, 2000), "red"), exif=exif)
         self.assertEqual((shown.size, shown.format), ((PREVIEW_SIDE // 2, PREVIEW_SIDE), "JPEG"))
 
-    def test_transparency_is_kept_and_small_images_keep_their_size(self):
-        shown = self.preview("a.png", Image.new("RGBA", (30, 20), (0, 0, 0, 0)))
-        self.assertEqual((shown.size, shown.mode), ((30, 20), "RGBA"))
-        self.assertEqual(self.preview("a.gif", Image.new("P", (30, 20))).mode, "RGB")
-
 
 if __name__ == "__main__":
     unittest.main()

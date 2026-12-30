@@ -2,6 +2,8 @@ import json
 import fnmatch
 import os
 import re
+import time
+from functools import lru_cache
 from pathlib import Path, PurePath
 from dataclasses import dataclass, field
 from typing import List, Any, Tuple, Optional
@@ -373,6 +375,19 @@ def fetch_provider_models(provider: str, api_key: str = "", base_url: str = "", 
 
 
 # --- Configuration Management ---
+def resolve_saved(path: str) -> Path:
+    """
+    The real location of a folder or file in the settings. Asking Windows for it is
+    slow with hundreds of them, so the answer is used again for a few seconds.
+    """
+    return _resolve_saved(path, int(time.monotonic() // 5))
+
+
+@lru_cache(maxsize=4096)
+def _resolve_saved(path: str, period: int) -> Path:
+    return Path(path).expanduser().resolve()
+
+
 # Tokens. On most computers Ollama gives models 4,000 by itself, which the instructions
 # and tools fill already, and then it drops the start of the conversation silently.
 DEFAULT_CONTEXT_LENGTH = 16384
@@ -523,7 +538,7 @@ class Config:
         llm_data = data.get("llm", {})
 
         def _parse_paths(path_list: List[str]) -> List[Path]:
-            return [Path(p).expanduser().resolve() for p in path_list]
+            return [resolve_saved(str(p)) for p in path_list]
 
         provider = llm_data.get("provider") or "openai"
         if provider not in PROVIDER_DEFAULTS:

@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from config.settings import DEFAULT_ALLOWED_PATHS
+from config.settings import DEFAULT_ALLOWED_PATHS, resolve_saved
 
 
 class SettingsError(PermissionError):
@@ -35,9 +35,9 @@ def load_allowed_folders(config_file):
     ):
         raise SettingsError("wrong format", config_file)
 
-    allowed = [Path(folder).expanduser().resolve() for folder in folders]
+    allowed = [resolve_saved(folder) for folder in folders]
     for default in DEFAULT_ALLOWED_PATHS:
-        default_path = Path(default).expanduser().resolve()
+        default_path = resolve_saved(str(default))
         if default_path not in allowed:
             allowed.append(default_path)
     return allowed

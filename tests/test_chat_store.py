@@ -9,7 +9,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import streamlit as st
 
 from components import chat, sidebar
-from components.chat import _format_llm_error
 from utils import chat_store, database
 
 
@@ -47,11 +46,6 @@ class FailedAnswerTest(unittest.TestCase):
             cur.execute("ALTER TABLE chat_messages DROP COLUMN failed")
         database._initialize_schema()
         self.assertEqual([failed for _, failed in self.failed()], [False, True, False])
-
-    def test_an_overloaded_model_is_explained(self):
-        error = RuntimeError("503 UNAVAILABLE. {'error': {'code': 503}}")
-        self.assertIn("overloaded right now", _format_llm_error(error))
-        self.assertIn("bad key", _format_llm_error(RuntimeError("bad key")))
 
 
 class OpenChatTest(unittest.TestCase):

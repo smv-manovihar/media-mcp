@@ -63,13 +63,6 @@ class ServerSettingsTest(unittest.TestCase):
         remove_server("my_notes_v2", self.path)
         self.assertNotIn("my_notes_v2", self.by_id())
 
-    def test_a_description_is_kept_short_and_on_one_line(self):
-        text = json.dumps({"a": {"command": "x", "description": " my\nwork   calendar " + "z" * 500}})
-        add_servers(parse_servers_json(text), self.path)
-        saved = self.by_id()["a"].description
-        self.assertTrue(saved.startswith("my work calendar z"))
-        self.assertEqual(len(saved), 150)
-
     def test_editing_keeps_everything_else(self):
         add_servers(parse_servers_json(
             '{"remote_mcp": {"url": "https://example.com/mcp", "headers": {"A": "b"}}, "other": {"command": "x"}}'

@@ -1,6 +1,7 @@
 """Files server: browse, read and organise files inside the allowed folders."""
 import os
 import shutil
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional
@@ -27,6 +28,11 @@ class Move(TypedDict):
 mcp = MCPServer("files", title="Files", log_level="WARNING")
 
 
+# So that a long list of allowed paths doesn't fill up the model's context.
+ALLOWED_PER_PAGE = 50
+MAX_LISTED_FILES = 20  # With more single files, only their folders are listed.
+
+
 def _reindex(path: Path) -> None:
     """Refresh the index entry of a file that was just written or copied."""
     if helpers.get_file_type(str(path)) == "image":
@@ -39,13 +45,51 @@ def _reindex(path: Path) -> None:
 
 
 @mcp.tool(annotations=READ_ONLY)
-def allowed_paths():
-    """List the folders you may work in, and the folders whose photos are indexed for search."""
+def allowed_paths(
+    contains: Annotated[
+        Optional[str], Field(description="Only paths with this in them, or that a given full path is in")
+    ] = None,
+    page: Page = 1,
+):
+    """
+    List the folders and single files you may use, one page at a time, and the folders whose photos are
+    indexed for search. If there are many single files, it only says how many are in which folder; use
+    'contains' to list those.
+    """
     config = load_config()
-    return {
-        "allowed_paths": [shown(p) for p in config.allowed_paths],
-        "media_indexed_paths": [shown(p) for p in config.media_index_allowed_paths],
+    wanted = (contains or "").strip(" \"'").replace("\\", "/").rstrip("/").lower()
+
+    def matching(paths):
+        names = [(path, shown(path)) for path in paths]
+        return [
+            (path, name) for path, name in names
+            if wanted in name.lower() or wanted.startswith(name.lower().rstrip("/") + "/")
+        ]
+
+    folders, single = [], []
+    for path, name in matching(config.allowed_paths):
+        (single if path.is_file() else folders).append(name)
+    entries = [*folders, *single]
+    summarized = not wanted and len(single) > MAX_LISTED_FILES
+    if summarized:
+        counts = Counter(name.rpartition("/")[0] for name in single)
+        entries = [*folders, *({"folder": f, "only_single_files": n} for f, n in sorted(counts.items()))]
+
+    page, total_pages = max(1, int(page)), max(1, (len(entries) + ALLOWED_PER_PAGE - 1) // ALLOWED_PER_PAGE)
+    result = {
+        "allowed_paths": entries[(page - 1) * ALLOWED_PER_PAGE : page * ALLOWED_PER_PAGE],
+        "page": page,
+        "total_pages": total_pages,
+        "has_more": page < total_pages,
     }
+    if summarized:
+        result["note"] = "Single files are only counted. Set 'contains' to a folder or part of a name to list them."
+    if page == 1:
+        indexed = [name for _, name in matching(config.media_index_allowed_paths)]
+        result["media_indexed_paths"] = indexed[:ALLOWED_PER_PAGE]
+        if len(indexed) > ALLOWED_PER_PAGE:
+            result["media_indexed_total"] = len(indexed)
+    return result
 
 
 @mcp.tool(annotations=READ_ONLY)

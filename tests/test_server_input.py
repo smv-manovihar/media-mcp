@@ -53,13 +53,22 @@ class ServerInputTest(unittest.TestCase):
         self.assertEqual(server.headers, {"Authorization": "Bearer a:b", "X-Team": "1"})
         self.assertEqual(self.one("npx thing", "", "", "API_KEY=a=b").env, {"API_KEY": "a=b"})
 
+    def test_just_a_key_is_enough_for_an_address(self):
+        for typed, headers in (
+            ("abc", {"Authorization": "Bearer abc"}), ("123:abc", {"Authorization": "Bearer 123:abc"}),
+            ("Bearer abc", {"Authorization": "Bearer abc"}), ("Authorization:Bearer abc", {"Authorization": "Bearer abc"}),
+            ("X-API-Key: abc", {"X-API-Key": "abc"}), ("x-key:abc", {"x-key": "abc"}), (" ", {}),
+        ):
+            with self.subTest(typed):
+                self.assertEqual(self.one("https://a.com/mcp", "", "", typed).headers, headers)
+
     def test_mistakes_are_explained(self):
         for args, message in (
             (("",), "Paste the server's"),
             (("npx a\nnpx b",), "on one line"),
             (('npx "a',), "isn't closed"),
             (('{"a": ',), "Paste|valid JSON"),
-            (("https://a.com/mcp", "", "", "just-a-token"), "Authorization: Bearer"),
+            (("https://a.com/mcp", "", "", "one\ntwo"), "Authorization: Bearer"),
             (("npx a", "", "", "KEY"), "API_KEY="),
             (("npx a", "web"), "built-in"),
         ):

@@ -1,5 +1,6 @@
 """
 Where the page is scrolled to: at the latest message, until the user scrolls up.
+Also turns the arrows of sections, which needs a script on the page as well.
 
 Streamlit has this too, for a chat box that isn't in `st.bottom`. But it glides
 through the whole chat every time another one is opened, and pulls the user back
@@ -12,6 +13,24 @@ import streamlit as st
 _JS = """
 const CLOSE = 2;  // Pixels. Browsers can stop a little before the end.
 const JUST_NOW = 1000;  // Milliseconds. A touch or key goes on scrolling for a while.
+
+// Streamlit swaps the arrow of a section for another one, so it jumps. This turns it.
+function turnArrow(event) {
+    const section = event.target.closest?.('summary');
+    if (!section || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const find = () => [...section.querySelectorAll('[data-testid="stIconMaterial"]')]
+        .find((icon) => icon.textContent.startsWith('keyboard_arrow_'));
+    const before = find()?.textContent;
+    let tries = before ? 30 : 0;  // A section with an icon of its own has no arrow.
+    const look = () => {
+        const arrow = find();
+        if (arrow && arrow.textContent !== before) {
+            const from = arrow.textContent.endsWith('down') ? -90 : 90;
+            arrow.animate([{ transform: `rotate(${from}deg)` }, { transform: 'none' }], { duration: 200, easing: 'ease' });
+        } else if (tries-- > 0) requestAnimationFrame(look);
+    };
+    look();
+}
 
 function follow(main, chat, following) {
     const state = { main, chat, following };
@@ -56,12 +75,13 @@ function follow(main, chat, following) {
     listen(main, 'click', (event) => {
         // Keep what the user opens in view, instead of going to the end of it.
         if (event.target.closest('summary')) state.following = false;
-        if (event.target.closest('[data-testid="stChatInputSubmitButton"], .st-key-retry_answer')) sent();
+        if (event.target.closest('[data-testid="stChatInputSubmitButton"], .st-key-retry_answer, .st-key-retry_from_start')) sent();
     });
     listen(main, 'keydown', (event) => {
         const send = event.key === 'Enter' && !event.shiftKey && !event.isComposing;
         if (send && event.target.closest('[data-testid="stChatInput"]')) sent();
     });
+    listen(document, 'click', turnArrow);
     const sent = () => state.open(true);
     state.open = (toEnd) => {
         used = -Infinity;

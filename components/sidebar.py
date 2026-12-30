@@ -19,9 +19,11 @@ from client import chat_names
 from client.agent import get_hub
 from config.provider_setup import GUIDES, suggest_model
 from client.image_input import detect_image_support
+from components.add_paths import ANY_FILE, add_paths
 from components.chat_list import chat_list
 from components.mcp_settings import render_mcp_settings
 from components.other_devices import render_other_devices
+from helpers.helpers import IMAGE_EXTENSIONS
 from utils.fileops_utils import scan_files
 from utils.background_tasks import scan_manager
 from utils import chat_store
@@ -220,7 +222,7 @@ def manage_sidebar():
                 col_ai, col_media, col_mcp = st.columns(3, gap="small")
                 col_ai.button("🧠 AI", key="btn_toggle_to_ai_settings", help="AI Provider & Model Settings", width="stretch",
                               on_click=_show_view, args=("ai_settings",))
-                col_media.button("📁 Folders", key="btn_toggle_to_media_settings", help="Media Paths & Indexing", width="stretch",
+                col_media.button("⚙️ Settings", key="btn_toggle_to_media_settings", help="Folders, skipped names and other devices", width="stretch",
                                  on_click=_show_view, args=("media_settings",))
                 col_mcp.button("🔌 Tools", key="btn_toggle_to_mcp_settings", help="MCP Servers & Tools", width="stretch",
                                on_click=_show_view, args=("mcp_settings",))
@@ -291,9 +293,10 @@ def manage_sidebar():
         elif view == "media_settings":
             st.button("⬅️ Back to Chats", key="btn_back_from_media", help="Back to Chats", width="stretch",
                       on_click=_show_view, args=("chats",))
-            st.subheader("📁 Paths & Rules")
+            st.subheader("⚙️ Settings")
 
             _render_media_settings()
+            render_other_devices()
 
         elif view == "mcp_settings":
             st.button("⬅️ Back to Chats", key="btn_back_from_mcp", help="Back to Chats", width="stretch",
@@ -812,7 +815,7 @@ def _render_media_settings():
 
     has_media_feedback = bool(st.session_state.get("media_feedback")) or is_media_active
     with st.expander("🖼️ Media Index Paths", expanded=has_media_feedback):
-        st.caption("Directories scanned and indexed for semantic and visual image search.")
+        st.caption("Photos you can search by what they show: whole folders, or single photos.")
 
         # --- Step 1: pending list (unsaved edits live here) ---
         # NOTE: intentionally NOT inside any form, so pressing Enter in the
@@ -822,10 +825,11 @@ def _render_media_settings():
         )
         if not st.session_state.temp_media_paths:
             st.caption("No media paths yet. Add one below, then Save.")
-        else:
+        # A long list scrolls by itself, so that the buttons below stay in reach.
+        with st.container(height=360 if len(st.session_state.temp_media_paths) > 8 else "content", border=False):
             for i, path in enumerate(list(st.session_state.temp_media_paths)):
                 col_path, col_del = st.columns([5, 1], vertical_alignment="center")
-                col_path.markdown(f"📁 `{path}`")
+                col_path.markdown(f"{'🖼️' if os.path.isfile(path) else '📁'} `{path}`")
                 if col_del.button(
                     "✕",
                     key=f"del_media_temp_{i}",
@@ -834,41 +838,10 @@ def _render_media_settings():
                     st.session_state.temp_media_paths.pop(i)
                     st.rerun()
 
-        # --- Add: its own form so Enter only adds ---
-        st.markdown("**Add a new path**")
-        with st.form(key="media_add_form", clear_on_submit=True, border=False):
-            new_media_path = st.text_input(
-                "New media path",
-                placeholder="Paste a directory…",
-                key="media_add_input",
-                label_visibility="collapsed",
-                autocomplete="off",
-            )
-            add_media_path_button = st.form_submit_button(
-                "➕ Add Media Path", width="stretch"
-            )
-            if add_media_path_button:
-                candidate = (new_media_path or "").strip()
-                if not candidate:
-                    st.warning("Enter a directory path first.")
-                elif not os.path.isdir(candidate):
-                    st.warning(f"Path '{candidate}' is not a valid directory.")
-                else:
-                    try:
-                        norm_new = str(Path(candidate).expanduser().resolve())
-                    except Exception:
-                        norm_new = candidate
-                    existing_norm = set()
-                    for p in st.session_state.temp_media_paths:
-                        try:
-                            existing_norm.add(str(Path(p).expanduser().resolve()))
-                        except Exception:
-                            existing_norm.add(p)
-                    if norm_new in existing_norm:
-                        st.warning(f"Path '{candidate}' is already in the list.")
-                    else:
-                        st.session_state.temp_media_paths.append(norm_new)
-                        st.rerun()
+        new_media_paths = add_paths("media", st.session_state.temp_media_paths, files=IMAGE_EXTENSIONS)
+        if new_media_paths:
+            st.session_state.temp_media_paths.extend(map(str, new_media_paths))
+            st.rerun()
 
         # --- Persist: single regular button, never a form submit ---
         scan_button = st.button(
@@ -885,7 +858,7 @@ def _render_media_settings():
             valid_paths = [
                 str(p)
                 for p in config.user_media_index_allowed_paths
-                if os.path.isdir(str(p))
+                if os.path.exists(str(p))
             ]
             if not valid_paths:
                 st.session_state.media_feedback = {
@@ -912,14 +885,15 @@ def _render_media_settings():
             )
 
     with st.expander("📂 Allowed Paths", expanded=is_files_active):
-        st.caption("Folders the AI agent can inspect and operate on.")
+        st.caption("The assistant can read, change and delete these files, and everything in these folders.")
 
         user_paths = [str(p) for p in config.user_allowed_paths]
 
-        if user_paths:
+        # A long list scrolls by itself, so that the buttons below stay in reach.
+        with st.container(height=360 if len(user_paths) > 8 else "content", border=False):
             for i, path in enumerate(user_paths):
                 col_path, col_del = st.columns([5, 1], vertical_alignment="center")
-                col_path.markdown(f"📁 `{path}`")
+                col_path.markdown(f"{'📄' if os.path.isfile(path) else '📁'} `{path}`")
                 if col_del.button("✕", key=f"del_allowed_{i}", help=f"Remove {path}"):
                     config.user_allowed_paths = [
                         p for p in config.user_allowed_paths if str(p) != path
@@ -927,38 +901,11 @@ def _render_media_settings():
                     _persist_config(config)
                     st.rerun()
 
-        # Dedicated Add form so Enter ONLY means Add (never Scan).
-        with st.form(key="allowed_add_form", clear_on_submit=True, border=False):
-            new_path = st.text_input(
-                "Add folder",
-                placeholder="Paste a folder path…",
-                key="sidebar_add_allowed_path",
-                label_visibility="collapsed",
-                autocomplete="off",
-            )
-            add_submitted = st.form_submit_button(
-                "➕ Add Path", key="btn_add_allowed_path", width="stretch"
-            )
-            if add_submitted:
-                new_path_val = new_path.strip() if new_path else ""
-                if not new_path_val:
-                    st.toast("Enter a path first.")
-                elif not os.path.isdir(new_path_val):
-                    st.toast(f"Path does not exist or is not a directory: {new_path_val}")
-                else:
-                    resolved_new = str(Path(new_path_val).expanduser().resolve())
-                    current = set()
-                    for p in config.user_allowed_paths:
-                        try:
-                            current.add(str(Path(str(p)).expanduser().resolve()))
-                        except Exception:
-                            current.add(str(p))
-                    if resolved_new in current:
-                        st.toast("Path already added.")
-                    else:
-                        config.user_allowed_paths.append(Path(resolved_new))
-                        _persist_config(config)
-                        st.rerun()
+        new_paths = add_paths("allowed", user_paths, files=ANY_FILE)
+        if new_paths:
+            config.user_allowed_paths.extend(new_paths)
+            _persist_config(config)
+            st.rerun()
 
         if st.button("🔄 Scan Files", key="btn_scan_allowed", width="stretch", type="primary",
                      help="Scan all allowed folders."):
@@ -991,8 +938,6 @@ def _render_media_settings():
         )
         with st.expander(f"{len(DEFAULT_EXCLUSIONS)} names are always skipped"):
             st.markdown(" ".join(f"`{name}`" for name in sorted(DEFAULT_EXCLUSIONS, key=str.lower)))
-
-    render_other_devices()
 
     with st.expander("📤 Export Image Metadata (CSV)", expanded=False):
         st.caption("Download the entire indexed images database (path, EXIF, GPS, location) as CSV. Exports stream in chunks, so any size is safe.")

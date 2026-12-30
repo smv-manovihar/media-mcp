@@ -16,7 +16,7 @@ from config.mcp_servers import (
     remove_server,
     update_server,
 )
-from config.server_input import read_server_input
+from config.server_input import input_kind, read_server_input
 from servers.registry import BUILTIN_SERVERS
 
 
@@ -35,7 +35,7 @@ def render_mcp_settings(hub: McpHub) -> None:
     if not added:
         st.caption("Nothing yet. Connect other services, such as your calendar or notes.")
     if st.button("Add a server", key="mcp_add", icon=":material/add:", width="stretch"):
-        for key in ("mcp_pending", "mcp_problem"):
+        for key in ("mcp_pending", "mcp_problem", "mcp_add_kind"):
             st.session_state.pop(key, None)
         _add_dialog(hub)
     for server in added:
@@ -175,28 +175,49 @@ def _remove_dialog(server: ServerConfig) -> None:
             st.rerun()
 
 
+# What the server's instructions can give -> what it is called in the dialog.
+_KINDS = {"address": "Web address", "command": "Command", "json": "JSON"}
+
+
 @st.dialog("Add a server", width="medium")
 def _add_dialog(hub: McpHub) -> None:
     state = st.session_state
+    kind = st.segmented_control(
+        "What do the server's instructions give you?", list(_KINDS), default="address", required=True,
+        format_func=_KINDS.get, key="mcp_add_kind", width="stretch",
+    )
+    name = secrets = ""
     with st.form("mcp_add_form", border=False, enter_to_submit=False):
-        text = st.text_area(
-            "Address, command or JSON", height=110,
-            placeholder="https://example.com/mcp\nnpx -y some-mcp-server\n{\"mcpServers\": {…}}",
-            help="Copy one of these from the server's setup instructions.",
-        )
-        name = st.text_input("Name (optional)", autocomplete="off", placeholder="Made from the address if empty")
-        description = _description_input()
-        with st.expander("Keys and passwords", icon=":material/key:"):
+        if kind == "json":
+            text = st.text_area("JSON", height=160, placeholder='{\n  "mcpServers": {\n    …\n  }\n}', key="mcp_add_json")
+        elif kind == "command":
+            text = st.text_input("Command", placeholder="npx -y some-mcp-server", autocomplete="off", key="mcp_add_command")
             secrets = st.text_area(
-                "Headers or environment variables", height=80,
-                placeholder="Authorization: Bearer …\nAPI_KEY=…",
-                help="One per line. Headers for an address, variables for a command.",
+                "Keys (optional)", height=80, placeholder="API_KEY=…", key="mcp_add_variables",
+                help="The environment variables from the instructions, one per line.",
             )
-        st.caption(":material/warning: Commands run on your computer. Only add servers you trust.")
+        else:
+            text = st.text_input("Web address", placeholder="https://example.com/mcp", autocomplete="off", key="mcp_add_address")
+            secrets = st.text_input(
+                "Key (optional)", type="password", autocomplete="off", key="mcp_add_key",
+                placeholder="Only if the server needs one",
+                help="If the instructions name a header, write that too, like X-API-Key: your-key.",
+            )
+        if kind != "json":  # Which has the name in it.
+            name = st.text_input("Name (optional)", autocomplete="off", placeholder="Chosen for you if empty", key="mcp_add_name")
+        description = _description_input()
+        if kind != "address":
+            runs = "runs" if kind == "command" else "can run"
+            st.caption(f":material/warning: This {runs} a program on your computer. Only add servers you trust.")
         submitted = st.form_submit_button("Connect", type="primary", width="stretch")
 
     if submitted:
         state.pop("mcp_pending", None)
+        if text.strip() and input_kind(text) != kind:
+            other = _KINDS[input_kind(text)]
+            what = "JSON" if kind == "json" else f"a {_KINDS[kind].lower()}"
+            st.error(f"This doesn't look like {what}. If it's from the instructions, choose **{other}** above.")
+            return
         try:
             new = read_server_input(text, name, description, secrets)
             add_servers(new, check_only=True)

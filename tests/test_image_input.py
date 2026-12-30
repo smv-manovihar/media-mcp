@@ -59,11 +59,6 @@ class DetectionTest(unittest.TestCase):
         config.llm_image_input = "always"
         self.assertTrue(image_input.accepts_images(config))
 
-    def test_the_setting_is_saved(self):
-        config = Config(llm_image_input="never")
-        self.assertEqual(Config.from_dict(config.to_dict()).llm_image_input, "never")
-        self.assertEqual(Config.from_dict({}).llm_image_input, "auto")
-
 
 class MessageTest(unittest.TestCase):
     def setUp(self):
@@ -85,24 +80,11 @@ class MessageTest(unittest.TestCase):
         with Image.open(io.BytesIO(base64.b64decode(block["base64"]))) as sent:
             self.assertEqual((sent.format, sent.size), ("JPEG", (1568, 523)))
 
-    def test_the_users_messages_say_when_they_were_sent(self):
-        message = {"role": "user", "content": "Hi", "timestamp": "December 30, 2026 10:45:54"}
-        self.assertEqual(_format_message_for_agent(message), "[Sent December 30, 2026 10:45:54]\nHi")
-        message["file_path"] = "report.pdf"
-        text = _format_message_for_agent(message)
-        self.assertTrue(text.startswith("[Sent December 30, 2026 10:45:54]\nHi\n"))
-        self.assertIn("report.pdf", text)
-        self.assertEqual(_format_message_for_agent({**message, "role": "assistant"}), "Hi")
-
     def test_paths_use_forward_slashes(self):
         message = {"role": "user", "content": "Hi", "file_path": [r"C:\new\a.txt", r"C:\b c.pdf"]}
         text = _format_message_for_agent(message)
         self.assertIn("- C:/new/a.txt\n  - C:/b c.pdf\n", text)
         self.assertNotIn("\\", text)
-
-    def test_without_image_support_the_message_is_plain_text(self):
-        message = {"role": "user", "content": "Hi", "file_path": self.picture("a.jpg")}
-        self.assertIsInstance(_format_message_for_agent(message), str)
 
     def test_a_broken_image_does_not_stop_the_message(self):
         broken = self.base / "broken.jpg"

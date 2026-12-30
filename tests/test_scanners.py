@@ -143,6 +143,14 @@ class ImageScannerTest(ScannerTest):
         self.assertEqual(self.indexed(), ["a.png", "b.png"])
         self.assertEqual((result["new_media_count"], result["updated_media_count"]), (0, 0))
 
+    def test_single_photos(self):
+        for name in ("a.jpg", "b.jpg"):
+            Image.new("RGB", (8, 8), "red" if name == "a.jpg" else "blue").save(self.photos / name)
+        one = str(self.photos / "a.jpg")
+        for paths in ([one], [one], [one, str(self.photos)]):  # Also when its folder is listed too.
+            self.module.scan_images(paths, prune=True)
+            self.assertEqual(self.indexed(), ["a.jpg"] if len(paths) == 1 else ["a.jpg", "b.jpg"])
+
     def test_deleting_a_copy_keeps_the_other_and_its_vector(self):
         for prune in (True, False):
             with self.subTest(prune=prune):

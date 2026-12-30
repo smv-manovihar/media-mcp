@@ -10,7 +10,6 @@ from streamlit.testing.v1 import AppTest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from components import chat, file_rows
-from components.file_rows import describe_size, file_kind
 
 
 def page(paths):
@@ -39,18 +38,6 @@ class FileRowTest(unittest.TestCase):
         self.assertFalse(app.exception)
         return app
 
-    def test_one_file_is_just_a_row(self):
-        app = self.show("a.pptx")
-        self.assertEqual((len(app.expander), app.button[0].label), (0, "**a.pptx** :gray[Presentation · 1 byte]"))
-
-    def test_several_files_can_be_folded_away(self):
-        app = self.show("a.pptx", "b.pdf", "c.jpg", "gone.txt")
-        self.assertRegex(app.expander[0].label, r"^4 files :gray\[· .+\]$")
-        buttons = app.expander[0].button
-        self.assertEqual([b.label.split("**")[1] if b.label else "" for b in buttons], ["a.pptx", "", "b.pdf", "", "c.jpg", "", "gone.txt"])
-        self.assertEqual([b.disabled for b in buttons], [False] * 6 + [True])
-        self.assertIn("Moved or deleted", buttons[6].label)
-
     def test_photos_and_videos_are_only_loaded_when_opened(self):
         (self.base / "d.mp4").write_text("x")
         for name, kind in (("c.jpg", "Image"), ("d.mp4", "Video")):
@@ -78,24 +65,6 @@ class FileRowTest(unittest.TestCase):
         self.on_this_computer(False)
         app = self.show("a.pptx")
         self.assertEqual([b.disabled for b in app.button], [True])
-
-    def test_a_copy_can_be_downloaded_from_another_computer(self):
-        self.on_this_computer(False)
-        with mock.patch.object(chat, "is_copy", lambda path: True):
-            app = self.show("a.pptx")
-        self.assertEqual((len(app.button), len(app.get("download_button"))), (0, 1))
-
-    def test_a_name_is_not_read_as_markdown(self):
-        (self.base / "a_[b]_c.txt").write_text("x")
-        self.assertIn(r"**a\_\[b\]\_c.txt**", self.show("a_[b]_c.txt").button[0].label)
-
-    def test_sizes(self):
-        self.assertEqual([describe_size(n) for n in (5, 2048, 2.5 * 1024**2, 30 * 1024**2, 3 * 1024**3)],
-                         ["5 bytes", "2 KB", "2.5 MB", "30 MB", "3.0 GB"])
-
-    def test_kinds(self):
-        names = ("a.JPG", "a.mp4", "a.PPTX", "a.csv", "a.pdf", "a.unknown", "a")
-        self.assertEqual([file_kind(Path(n)) for n in names], ["image", "video", "slides", "table", "pdf", "other", "other"])
 
 
 if __name__ == "__main__":

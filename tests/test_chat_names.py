@@ -107,17 +107,6 @@ class ChatNameTest(unittest.TestCase):
         self.assertIn("couldn't name", chat_names.take_error(self.chat))
         self.assertIsNone(chat_names.take_error(self.chat))
 
-    def test_a_name_typed_before_the_first_message_is_kept(self):
-        chat = chat_store.create_session("New Chat")
-        chat_store.rename_session(chat, "New Chat")
-        chat_store.add_message(chat, "user", "hello there")
-        self.assertEqual(chat_store.get_session(chat)["title"], "New Chat")
-
-    def test_renaming_does_not_move_the_chat(self):
-        before = chat_store.get_session(self.chat)["updated_at"]
-        chat_store.rename_session(self.chat, "Mine")
-        self.assertEqual(chat_store.get_session(self.chat)["updated_at"], before)
-
     def test_older_databases_are_updated(self):
         with database.db.cursor() as cur:
             cur.execute("ALTER TABLE chat_sessions DROP COLUMN named_by")

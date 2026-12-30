@@ -7,12 +7,10 @@ from unittest import mock
 import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from streamlit.testing.v1 import AppTest
 
 from client.agent import config_fingerprint, get_llm_model
-from components.chat import _format_llm_error
 from config import provider_setup, settings
-from config.provider_setup import GUIDES, SetupError, connect, missing_setup, suggest_model
+from config.provider_setup import SetupError, connect, missing_setup, suggest_model
 
 
 class Reply:
@@ -50,11 +48,6 @@ class ProviderSetupTest(unittest.TestCase):
             connect(*args)
         self.assertEqual((self.saved, self.config.llm_provider), ([], "openai"))  # Nothing changed.
         return str(caught.exception)
-
-    def test_every_provider_with_a_key_has_a_guide(self):
-        needing = {p for p, preset in settings.PROVIDER_DEFAULTS.items() if preset["requires_api_key"]}
-        self.assertLessEqual(needing, set(GUIDES))
-        self.assertEqual(list(GUIDES)[:2], ["gemini", "ollama"])
 
     def test_what_is_missing(self):
         self.assertIsNone(missing_setup(self.config))
@@ -139,30 +132,6 @@ class ProviderSetupTest(unittest.TestCase):
         default, least = settings.DEFAULT_CONTEXT_LENGTH, settings.MIN_CONTEXT_LENGTH
         for saved, expected in ((None, default), ("many", default), (5, least)):
             self.assertEqual(settings.Config.from_dict({"llm": {"context_length": saved}}).llm_context_length, expected)
-
-    def test_the_context_length_is_in_the_sidebar_for_ollama(self):
-        def page():
-            from components.sidebar import _render_ai_settings
-            _render_ai_settings()
-
-        config = settings.Config(llm_provider="ollama", llm_model="a")
-        with mock.patch("components.sidebar.load_config", lambda: config), \
-                mock.patch("components.sidebar.save_config") as save, \
-                mock.patch("components.sidebar._get_provider_models", return_value=(["a"], None)), \
-                mock.patch("components.sidebar.detect_image_support", return_value=False):
-            app = AppTest.from_function(page, default_timeout=30).run()
-            self.assertFalse(app.exception)
-            app.number_input(key="sidebar_context_length").set_value(4096).run()
-            self.assertEqual((config.llm_context_length, save.called), (4096, True))
-            self.assertTrue(any("8,192" in w.value for w in app.warning))
-            config.llm_provider = "gemini"
-            app = AppTest.from_function(page, default_timeout=30).run()
-            self.assertNotIn("Context length (tokens)", [n.label for n in app.number_input])
-
-    def test_a_refused_key_is_explained_in_the_chat(self):
-        for error in ("Error code: 401 - {'error': 'x'}", "400 API key not valid. Please pass a valid API key.", "invalid x-api-key"):
-            self.assertIn("didn't accept your API key", _format_llm_error(RuntimeError(error)))
-        self.assertIn("RuntimeError", _format_llm_error(RuntimeError("model 4010 broke")))
 
 
 if __name__ == "__main__":

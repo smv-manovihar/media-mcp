@@ -10,15 +10,27 @@ _ADDRESS = re.compile(r"(localhost|\d+(\.\d+){3}|[\w-]+(\.[\w-]+)+)(:\d+)?/\S*",
 _RUNNERS = {"npx", "uvx", "bunx", "pnpx", "uv", "npm", "pnpm", "node", "python", "python3", "py", "docker", "deno", "bun"}
 
 
+def input_kind(text: str) -> str:
+    """Whether this is an "address", a "command" or "json"."""
+    text = text.strip()
+    if text.startswith(("{", '"')) and ":" in text and "{" in text:
+        return "json"
+    if _ADDRESS.fullmatch(text) or re.match(r"https?://\S+$", text, re.IGNORECASE):
+        return "address"
+    return "command"
+
+
 def read_server_input(text: str, name: str = "", description: str = "", secrets: str = "") -> List[ServerConfig]:
     """
     `text` is an address, a command or the JSON from a server's instructions.
-    `secrets` has one header (for an address) or variable (for a command) a line.
+    `secrets` has one variable a line for a command. For an address, it is a key,
+    or one header a line.
     """
     text = text.strip()
     if not text:
         raise McpConfigError("Paste the server's address, command or JSON first.")
-    if text[0] in '{"' and ":" in text and "{" in text:
+    kind = input_kind(text)
+    if kind == "json":
         # Instructions often show just the entry, without the braces around it.
         servers = parse_servers_json(text if text[0] == "{" else "{" + text.rstrip(",") + "}")
         if len(servers) == 1 and (name.strip() or description.strip()):
@@ -33,8 +45,8 @@ def read_server_input(text: str, name: str = "", description: str = "", secrets:
     if _ADDRESS.fullmatch(text):
         local = re.match(r"localhost|127\.", text, re.IGNORECASE)
         text = f"{'http' if local else 'https'}://{text}"
-    if re.match(r"https?://\S+$", text, re.IGNORECASE):
-        data.update(url=text, headers=_pairs(secrets, ":", "header", "Authorization: Bearer …"))
+    if kind == "address":
+        data.update(url=text, headers=_headers(secrets))
         if urlsplit(text).path.rstrip("/").endswith("/sse"):
             data["type"] = "sse"
         return [parse_server(name.strip() or _name_from_address(text), data)]
@@ -52,6 +64,14 @@ def _split(text: str) -> List[str]:
         return list(lexer)
     except ValueError:
         raise McpConfigError("A quote in this command isn't closed.") from None
+
+
+def _headers(text: str) -> Dict[str, str]:
+    """Just a key is sent the way most servers want it. Others say which header to use."""
+    key = text.strip()
+    if key and "\n" not in key and not re.match(r"[\w-]+:\s|(authorization|x-[\w-]+):", key, re.IGNORECASE):
+        return {"Authorization": key if re.match(r"(bearer|basic)\s", key, re.IGNORECASE) else f"Bearer {key}"}
+    return _pairs(text, ":", "header", "Authorization: Bearer …")
 
 
 def _pairs(text: str, separator: str, what: str, example: str) -> Dict[str, str]:

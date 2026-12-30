@@ -14,7 +14,7 @@ def block_other_devices() -> None:
     st.title("📁 MediaMCP")
     st.info(
         "MediaMCP is only open on the computer it runs on.\n\n"
-        "To use it here, turn on **📁 Folders → 📱 Other Devices** on that computer, then reload this page. "
+        "To use it here, turn on **⚙️ Settings → 📱 Other devices can open MediaMCP** on that computer, then reload this page. "
         f"If this is that computer, open http://localhost:{st.get_option('server.port')} instead."
     )
     st.stop()
@@ -38,27 +38,26 @@ def _own_address() -> str:
 
 
 def render_other_devices() -> None:
-    allowed = load_config().open_to_network
-    with st.expander("📱 Other Devices", expanded=allowed):
-        here = is_this_computer()
-        st.toggle(
-            "Let devices on my network use MediaMCP",
-            value=allowed,
-            key="open_to_network",
-            on_change=_save,
-            disabled=not here,
-            help=None if here else "Only the computer that MediaMCP runs on can change this.",
-        )
-        if not allowed:
-            st.caption("Only this computer can open it.")
-            return
-        address = _own_address()
-        if address:
-            st.caption("On a device on the same network, open:")
-            st.code(f"http://{address}:{st.get_option('server.port')}", language=None)
-        else:
-            st.caption("This computer isn't on a network right now.")
-        st.warning(
-            "There is no password. Anyone on your network can read your chats, change the settings, "
-            "and change or delete files in your allowed folders. Turn it off on public Wi-Fi."
-        )
+    here = is_this_computer()
+    allowed = st.toggle(
+        "📱 Other devices can open MediaMCP",
+        value=load_config().open_to_network,
+        key="open_to_network",
+        on_change=_save,
+        disabled=not here,
+        help="Phones and computers on your network. " + (
+            "Without this, only this computer can." if here
+            else "Only the computer that MediaMCP runs on can change this."
+        ),
+    )
+    if not allowed:
+        return
+    address = _own_address()
+    if address:
+        st.code(f"http://{address}:{st.get_option('server.port')}", language=None)
+    else:
+        st.caption("This computer isn't on a network right now.")
+    st.caption(
+        ":material/warning: No password: anyone on your network can read your chats, change the settings, and "
+        "change or delete your allowed files. Turn it off on public Wi-Fi."
+    )

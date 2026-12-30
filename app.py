@@ -91,7 +91,7 @@ st.markdown(
     [data-testid="stSidebar"] [class*="st-key-mcp_head_"] button:hover {
         opacity: 1;
     }
-    /* Settings views only (AI Config / Paths & Rules, detected via their
+    /* Settings views only (AI Config / Settings, detected via their
        Back buttons): looser Back -> subheader -> expander rhythm.
        Chats view is untouched. */
     [data-testid="stSidebar"]:has(.st-key-btn_back_from_ai) [data-testid="stSidebarUserContent"],
@@ -263,7 +263,8 @@ st.markdown(
         gap: 0.4rem !important;
     }
     .st-key-sidebar_header_toolbar div[data-testid="stHorizontalBlock"] > div {
-        flex: 1 1 80px !important;
+        flex: 1 1 max-content !important;  /* As wide as its text needs. */
+        width: auto !important;
         min-width: 72px !important;
     }
     .st-key-sidebar_header_toolbar button {
@@ -307,7 +308,7 @@ st.markdown(
 
     /* Hide Streamlit's automatic "Press Enter to submit form" hint inside
        sidebar forms — the Add inputs already explain that Enter adds. */
-    [data-testid="stSidebar"] [data-testid="stInputInstructions"] {
+    [data-testid="stSidebar"] [data-testid="InputInstructions"] {
         display: none !important;
     }
 

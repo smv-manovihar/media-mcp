@@ -188,8 +188,8 @@ def get_session_messages(session_id: str) -> List[Dict[str, Any]]:
                 rows = cur.fetchall()
                 schema_version = 1
 
-        cur.execute("SELECT id FROM chat_messages WHERE session_id = ? AND failed = '1'", (session_id,))
-        failed_ids = {row[0] for row in cur.fetchall()}
+        cur.execute("SELECT id, steps FROM chat_messages WHERE session_id = ? AND failed = '1'", (session_id,))
+        failed = dict(cur.fetchall())
 
     messages = []
     for r in rows:
@@ -240,7 +240,8 @@ def get_session_messages(session_id: str) -> List[Dict[str, Any]]:
             "model": model or "",
             "token_usage": token_usage,
             "timestamp": timestamp,
-            "failed": msg_id in failed_ids,
+            "failed": msg_id in failed,
+            "steps": failed.get(msg_id),
         }
         messages.append(msg_dict)
 
@@ -383,10 +384,10 @@ def add_message(
     return msg_id
 
 
-def mark_failed(message_id: str) -> None:
-    """Note that this answer is an error, so that it can be retried."""
+def mark_failed(message_id: str, steps: Optional[str] = None) -> None:
+    """Note that this answer is an error, and what was done before it, so that it can be retried."""
     with database.db.cursor() as cur:
-        cur.execute("UPDATE chat_messages SET failed = '1' WHERE id = ?", (message_id,))
+        cur.execute("UPDATE chat_messages SET failed = '1', steps = ? WHERE id = ?", (steps, message_id))
 
 
 def delete_message(message_id: str) -> None:

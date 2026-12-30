@@ -208,6 +208,12 @@ def _initialize_schema():
         except sqlite3.OperationalError:
             cur.execute("ALTER TABLE chat_sessions ADD COLUMN named_by TEXT")
 
+        # --- Migration: steps (what was done before an answer failed, see client/resume.py) ---
+        try:
+            cur.execute("SELECT steps FROM chat_messages LIMIT 1")
+        except Exception:
+            cur.execute("ALTER TABLE chat_messages ADD COLUMN steps TEXT")
+
         # --- Migration: file_mtime for fast stat-based change detection ---
         # Lets incremental scans skip re-hashing large unchanged files (e.g. videos).
         try:

@@ -22,6 +22,7 @@ from client.chat_names import name_new_chat
 from client.capabilities import describe_for_model, describe_for_user, list_capabilities
 from client.direct_images import ChatContext
 from client.image_input import accepts_images, attached_images, image_block, newest_images
+from client.resume import Steps, load_steps, save_steps
 from components.file_access import (
     allowed_in_chat,
     ask_permission,
@@ -783,7 +784,7 @@ def handle_user_input(agent: Any, welcome: Any, chat: Any, retry_spot: Any = Non
                 del st.session_state["waiting_message"]
                 with chat:
                     if retry:
-                        _answer(agent, waiting["ask"], answer)
+                        _answer(agent, waiting["ask"], answer, waiting.get("resume"))
                     else:
                         _send_message(agent, waiting["prompt"], waiting["uploads"], waiting["mentioned"],
                                       waiting["ask"], answer)
@@ -791,7 +792,7 @@ def handle_user_input(agent: Any, welcome: Any, chat: Any, retry_spot: Any = Non
             with chat:
                 _retry(agent, chat_id)
         elif retry_spot:
-            retry_spot.button("🔄 Retry", key="retry_answer", on_click=_prepare_retry, args=(chat_id,))
+            _show_retry(retry_spot, chat_id)
         return
     st.session_state.pop("waiting_message", None)
 
@@ -866,8 +867,11 @@ def _send_message(
     _answer(agent, ask, answer)
 
 
-def _answer(agent: Any, ask: List[Path], answer: str):
-    """Answer the last message, with the access that the user gave for it."""
+def _answer(agent: Any, ask: List[Path], answer: str, resume: Optional[Dict[str, Any]] = None):
+    """
+    Answer the last message, with the access that the user gave for it. `resume` is
+    the failed answer to continue, if any.
+    """
     chat_id = st.session_state.get("active_session_id")
     allowed = set(allowed_in_chat(chat_id))
     if answer != "no":
@@ -882,19 +886,38 @@ def _answer(agent: Any, ask: List[Path], answer: str):
         st.warning("⚠️ Agent is not initialized. Please check the console for errors.")
         return
     with allow_reading(allowed):
-        _process_agent_response(agent)
+        _process_agent_response(agent, resume)
     if st.session_state.messages[-1].get("failed"):
         st.rerun()  # Shows the Retry button.
     if name_new_chat(st.session_state.active_session_id):
         st.rerun()  # The chat list then waits for the name.
 
 
-def _prepare_retry(chat_id: Optional[str]):
+def _show_retry(spot: Any, chat_id: Optional[str]):
+    """Retry continues where the answer failed. If that was after some steps, it can also start over."""
+    steps = st.session_state.messages[-1].get("steps")
+    with spot.container(horizontal=True):
+        st.button(
+            "🔄 Retry", key="retry_answer", on_click=_prepare_retry, args=(chat_id,),
+            help="Goes on from where it stopped. What is done isn't repeated." if steps else None,
+        )
+        if steps:
+            st.button(
+                "Start over", key="retry_from_start", type="tertiary", on_click=_prepare_retry, args=(chat_id, True),
+                help="Answers again from the beginning, and may repeat what it did.",
+            )
+
+
+def _prepare_retry(chat_id: Optional[str], start_over: bool = False):
     """Take the failed answer away before the page is drawn again."""
     messages = st.session_state.messages
+    st.session_state.pop("retry_from", None)
     if messages and messages[-1].get("failed"):
         failed = messages.pop()
-        if failed.get("id"):
+        if failed.get("steps") and not start_over:
+            # Stays saved until the new answer is, so that closing the page loses no steps.
+            st.session_state.retry_from = failed
+        elif failed.get("id"):
             chat_store.delete_message(failed["id"])
     st.session_state.retry_chat = chat_id or ""
 
@@ -902,6 +925,7 @@ def _prepare_retry(chat_id: Optional[str]):
 def _retry(agent: Any, chat_id: Optional[str]):
     """Answer the last message again, asking for file access only if it was lost."""
     messages = st.session_state.messages
+    resume = st.session_state.pop("retry_from", None)
     if not messages or messages[-1]["role"] != "user":
         return
     message = messages[-1]
@@ -918,9 +942,9 @@ def _retry(agent: Any, chat_id: Optional[str]):
         if not any(p.is_relative_to(g) for g in given)
     ]
     if ask and is_this_computer():
-        st.session_state.waiting_message = {"chat_id": chat_id, "ask": ask, "retry": True}
+        st.session_state.waiting_message = {"chat_id": chat_id, "ask": ask, "retry": True, "resume": resume}
         st.rerun()
-    _answer(agent, list(given), "once")
+    _answer(agent, list(given), "once", resume)
 
 
 def _save_and_show_message(prompt: str, saved_paths: List[str]):
@@ -983,9 +1007,10 @@ def _save_and_show_message(prompt: str, saved_paths: List[str]):
             _display_user_files(saved_paths, "new")
 
 
-def _process_agent_response(agent: Any):
+def _process_agent_response(agent: Any, resume: Optional[Dict[str, Any]] = None):
     """
     Process and stream agent response using LangChain event streaming.
+    `resume` is a failed answer, which is replaced by one that goes on after its steps.
     Provides live stage-aware status indicator, chronological inter-tool monologue routing,
     and native stop handling with SQLite persistence.
     """
@@ -1048,6 +1073,12 @@ def _process_agent_response(agent: Any):
             # Accumulated token usage across all model turns in this response
             "token_usage": {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "total_tokens": 0},
         }
+
+        if resume:
+            state["reasoning"] = resume.get("reasoning") or ""
+            state["monologue"] = resume.get("monologue") or ""
+            state["tool_calls_data"] = {call["id"]: dict(call) for call in resume.get("tool_calls") or []}
+            state["token_usage"].update(resume.get("token_usage") or {})
 
         def _append_to_monologue(text: str):
             """Move intermediate narration into the thought-process buffer."""
@@ -1133,13 +1164,18 @@ def _process_agent_response(agent: Any):
 
             formatted_messages = prompt_template.format_messages(messages=message_tuples)
             _debug_log(f"formatted_messages count: {len(formatted_messages)}")
+            earlier = []
+            if resume:
+                model = (config.llm_provider or "", config.llm_model or "")
+                earlier = load_steps(resume.get("steps"), (resume.get("provider"), resume.get("model")) == model)
+            steps = state_dict["steps"] = Steps(len(formatted_messages), earlier)
             for idx, fm in enumerate(formatted_messages):
                 _debug_log(f"  formatted[{idx}]: {type(fm).__name__} content={repr(fm.content)[:100]}")
 
             # LangChain event streaming with strict arrival-order sequencing
             _debug_log("Calling agent.astream_events(version='v2')...")
             events_gen = agent.astream_events(
-                {"messages": formatted_messages},
+                {"messages": [*formatted_messages, *earlier]},
                 version="v2",
                 context=context,
                 config={"recursion_limit": MAX_STEPS},  # Otherwise astream_events sets it to 25.
@@ -1156,6 +1192,7 @@ def _process_agent_response(agent: Any):
             async for event in stream:
                 event_count += 1
                 event_name = event.get("event")
+                steps.follow(event)
                 _debug_log(f"Event #{event_count}: name={event_name}, event_keys={list(event.keys())}")
 
                 if event_name == "on_chat_model_start":
@@ -1351,6 +1388,8 @@ def _process_agent_response(agent: Any):
             )
 
         _stream_exception = None
+        if resume:
+            _render_live_thought_process()
         try:
             # Use a fresh loop per request — never reuse the shared init_agent loop.
             # Reusing it crashes with "This event loop is already running" when a
@@ -1453,6 +1492,7 @@ def _process_agent_response(agent: Any):
                 "model": asst_model,
                 "token_usage": asst_token_usage,
                 "failed": state["failed"],
+                "steps": save_steps(state["steps"].finished()) if state["failed"] and "steps" in state else None,
             }
             st.session_state.messages.append(assistant_msg)
 
@@ -1476,7 +1516,9 @@ def _process_agent_response(agent: Any):
                     token_usage=asst_token_usage,
                 )
                 if state["failed"]:
-                    chat_store.mark_failed(assistant_msg["id"])
+                    chat_store.mark_failed(assistant_msg["id"], assistant_msg["steps"])
+                if resume and resume.get("id"):
+                    chat_store.delete_message(resume["id"])
 
             if _stream_exception:
                 raise _stream_exception

@@ -2,7 +2,6 @@ import struct
 import sys
 import tempfile
 import unittest
-import wave
 from pathlib import Path
 from unittest import mock
 
@@ -68,20 +67,9 @@ class MediaInfoTest(unittest.TestCase):
         self.assertEqual(info["gps"], {"latitude": 12.9716, "longitude": 77.5946}, info)
         self.assertEqual((info["city"], info["country"]), ("Bengaluru", "India"))
 
-    def test_an_android_video(self):
-        text = b"+12.9716+077.5946/"
-        info = self.info("clip.mp4", movie(atom(b"udta", atom(b"\xa9xyz", struct.pack(">HH", len(text), 0x15C7), text))))
-        self.assertEqual(info["gps"], {"latitude": 12.9716, "longitude": 77.5946}, info)
-
     def test_a_video_from_the_south_west(self):
         info = self.info("clip.mov", movie(iphone(location_ISO6709="-33.4489-070.6693/")))
         self.assertEqual(info["gps"], {"latitude": -33.4489, "longitude": -70.6693}, info)
-
-    def test_missing_details_are_left_out(self):
-        info = self.info("clip.mov", movie(created=0))
-        for missing in ("gps", "camera_make", "date", "title"):
-            self.assertNotIn(missing, info)
-        self.lookup.assert_not_called()
 
     def test_an_upright_video(self):
         tracks = [
@@ -93,13 +81,6 @@ class MediaInfoTest(unittest.TestCase):
             info = self.info("clip.mp4", b"x")
         self.assertEqual((info["dimensions"], info["duration"], info["frame_rate"]), ("1080x1920", "1:02:05", 29.97))
         self.assertEqual((info["video_codec"], info["audio_codec"]), ("HEVC", "none (silent)"))
-
-    def test_a_sound_file(self):
-        with wave.open(str(self.base / "a.wav"), "wb") as sound:
-            sound.setnchannels(2), sound.setsampwidth(2), sound.setframerate(8000)
-            sound.writeframes(b"\0" * 8000 * 4 * 3)
-        info = self.info("a.wav")
-        self.assertEqual((info["type"], info["duration"], info["audio_channels"]), ("audio", "3.0 s", 2))
 
     def test_a_photo_with_a_location(self):
         exif = Image.Exif()

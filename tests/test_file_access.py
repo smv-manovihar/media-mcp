@@ -33,6 +33,21 @@ class TemporaryAccessTest(unittest.TestCase):
     def read(self, path):
         return str(files.read_file(str(path)))
 
+    def test_a_single_file_can_be_allowed(self):
+        other = self.note.with_name("other.txt")
+        other.write_text("other text")
+        near = self.note.with_name("note.txt.bak")
+        near.write_text("backup")
+        self.config.write_text(json.dumps({"allowed_paths": [str(self.note)]}))
+        self.assertIn("private text", self.read(self.note))
+        files.write_file(str(self.note), "changed", overwrite=True)
+        self.assertEqual(self.note.read_text(), "changed")
+        for path in (other, near, self.note.parent):
+            self.assertFalse(access.can_read(path))
+        self.assertIn("Access denied", str(files.list_directory(str(self.note.parent))))
+        self.assertIn("Access denied", str(files.move(str(self.note), str(self.note.parent / "moved.txt"))))
+        self.assertTrue(self.note.exists())
+
     def test_the_old_uploads_folder_is_not_allowed_by_itself(self):
         self.assertFalse(access.can_read(PROJECT_ROOT / "uploads" / "note.txt"))
 

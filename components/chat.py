@@ -13,6 +13,7 @@ from typing import Any, Tuple, List, Dict, Optional
 from PIL import Image, ImageOps
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 import client.prompts as prompts
+from client.image_input import accepts_images, attached_images, image_block, newest_images
 from config.settings import load_config
 from utils import chat_store
 from utils.deduplication import save_uploaded_file_deduplicated
@@ -254,7 +255,10 @@ def _parse_tool_output(output: Any) -> Tuple[Any, bool]:
         return "", False
 
     if hasattr(output, "content"):
-        output = output.content
+        # MCP marks a failed call on the message itself, not in its text.
+        failed = getattr(output, "status", None) == "error"
+        parsed, is_error = _parse_tool_output(output.content)
+        return parsed, failed or is_error
 
     if isinstance(output, str):
         trimmed = output.strip()
@@ -791,7 +795,7 @@ def _get_mime_type(filename: str) -> str:
     return mime_types.get(ext, "application/octet-stream")
 
 
-def handle_user_input(agent: Any, agent_loop: Any):
+def handle_user_input(agent: Any):
     """Handle user input with native stop button, file deduplication, and persistence."""
     user_input = st.chat_input(
         "Ask me anything...",
@@ -889,24 +893,19 @@ def handle_user_input(agent: Any, agent_loop: Any):
             _display_user_files(saved_paths)
 
     # Process with agent
-    if agent and agent_loop:
-        _process_agent_response(agent, agent_loop)
+    if agent:
+        _process_agent_response(agent)
     else:
         st.warning("⚠️ Agent is not initialized. Please check the console for errors.")
 
 
-def _process_agent_response(agent: Any, agent_loop: Any):
+def _process_agent_response(agent: Any):
     """
     Process and stream agent response using LangChain event streaming.
     Provides live stage-aware status indicator, chronological inter-tool monologue routing,
     and native stop handling with SQLite persistence.
     """
     _debug_log("=== _process_agent_response CALLED ===")
-    _debug_log(
-        f"Agent: {type(agent)}, Loop: {agent_loop} "
-        f"(is_running={getattr(agent_loop, 'is_running', lambda: None)()}, "
-        f"is_closed={getattr(agent_loop, 'is_closed', lambda: None)()})"
-    )
 
     with st.chat_message("assistant"):
         reasoning_placeholder = st.empty()
@@ -1069,11 +1068,15 @@ def _process_agent_response(agent: Any, agent_loop: Any):
             )
             _debug_log(f"recent_msgs count: {len(recent_msgs)}")
 
+            images = newest_images(recent_msgs)
+            if images and not accepts_images(config):
+                images = set()
+
             message_tuples = []
             for msg in recent_msgs:
                 role = msg.get("role", "user")
                 if role == "user":
-                    content = _format_message_for_agent(msg)
+                    content = _format_message_for_agent(msg, images)
                 else:
                     content = msg.get("content") or ""
                 if content:
@@ -1426,19 +1429,27 @@ def _process_agent_response(agent: Any, agent_loop: Any):
                 raise _stream_exception
 
 
-def _format_message_for_agent(msg: Dict[str, Any]) -> str:
-    """Format message for agent consumption with clean file details."""
+def _format_message_for_agent(msg: Dict[str, Any], images: set = frozenset()) -> Any:
+    """
+    Format message for agent consumption with clean file details.
+    Attachments listed in `images` are included for the model to look at.
+    """
     if msg.get("role") != "user":
         return msg.get("content", "")
 
     uploaded = msg.get("file_path")
     if uploaded and uploaded != "None" and uploaded != ["None"]:
         uploaded_txt = str(uploaded)
-        return (
+        blocks = [image_block(p) for p in attached_images(msg) if p in images]
+        blocks = [b for b in blocks if b]
+        seen = "- The uploaded images are included below, so look at them directly.\n" if blocks else ""
+        text = (
             f"Message details:\n"
             f"- Sent at: {msg.get('timestamp', '')}\n"
             f"- Uploaded file: {uploaded_txt}\n"
+            f"{seen}"
             f"---\n"
             f"Message content:\n{msg.get('content', '')}"
         )
+        return [{"type": "text", "text": text}, *blocks] if blocks else text
     return msg.get("content", "")

@@ -1,7 +1,8 @@
 import streamlit as st
 from components.sidebar import manage_sidebar
 from components.chat import display_greeting, display_chat_history, handle_user_input, sync_chat_session_url
-from client.agent import init_agent, config_fingerprint
+from client.agent import config_fingerprint, get_hub, init_agent
+from config.mcp_servers import McpConfigError, load_servers
 from config.settings import load_config
 
 st.set_page_config(page_title="MediaMCP", page_icon="📁", layout="wide")
@@ -58,8 +59,10 @@ st.markdown(
        Chats view is untouched. */
     [data-testid="stSidebar"]:has(.st-key-btn_back_from_ai) [data-testid="stSidebarUserContent"],
     [data-testid="stSidebar"]:has(.st-key-btn_back_from_media) [data-testid="stSidebarUserContent"],
+    [data-testid="stSidebar"]:has(.st-key-btn_back_from_mcp) [data-testid="stSidebarUserContent"],
     [data-testid="stSidebar"]:has(.st-key-btn_back_from_ai) [data-testid="stSidebarUserContent"] > div,
-    [data-testid="stSidebar"]:has(.st-key-btn_back_from_media) [data-testid="stSidebarUserContent"] > div {
+    [data-testid="stSidebar"]:has(.st-key-btn_back_from_media) [data-testid="stSidebarUserContent"] > div,
+    [data-testid="stSidebar"]:has(.st-key-btn_back_from_mcp) [data-testid="stSidebarUserContent"] > div {
         gap: 0.6rem !important;
     }
     [data-testid="stSidebar"]:has(.st-key-btn_back_from_ai) h3,
@@ -106,11 +109,12 @@ st.markdown(
         gap: 0.4rem !important;
     }
     .st-key-sidebar_header_toolbar div[data-testid="stHorizontalBlock"] > div {
-        flex: 1 1 110px !important;
-        min-width: 90px !important;
+        flex: 1 1 80px !important;
+        min-width: 72px !important;
     }
     .st-key-sidebar_header_toolbar button {
         width: 100% !important;
+        padding: 0 0.35rem !important;
         min-height: 2.35rem !important;
         white-space: nowrap !important;
         overflow: hidden !important;
@@ -118,7 +122,8 @@ st.markdown(
     }
     /* Back-to-chats buttons are full-width already; keep them left-aligned */
     .st-key-btn_back_from_ai button,
-    .st-key-btn_back_from_media button {
+    .st-key-btn_back_from_media button,
+    .st-key-btn_back_from_mcp button {
         justify-content: flex-start !important;
         text-align: left !important;
         white-space: nowrap !important;
@@ -435,7 +440,19 @@ sync_chat_session_url()
 # automatically invalidates the cached agent (previously stuck on old provider).
 _cfg_snapshot = load_config()
 _fingerprint = config_fingerprint(_cfg_snapshot)
-agent, agent_loop = init_agent(cache_key=_fingerprint)
+# Match the running MCP servers to the settings; only changed ones are touched.
+hub = get_hub()
+try:
+    _servers = load_servers()
+except McpConfigError as e:
+    _servers = []
+    st.error(f"⚠️ Every tool is off, because the server settings can't be used.\n\n{e}")
+with st.spinner("Connecting to MCP servers…"):
+    _servers_changed = hub.sync(_servers)
+if _servers_changed and st.session_state.sidebar_view == "mcp_settings":
+    st.rerun()  # The page was drawn before the servers changed.
+
+agent = init_agent(cache_key=(_fingerprint, hub.version))
 # Display greeting on empty chat, otherwise show conversation history
 if not st.session_state.messages:
     st.title("📁 MediaMCP")
@@ -444,7 +461,7 @@ else:
     display_chat_history()
 
 # Check agent readiness
-if agent is None or agent_loop is None:
+if agent is None:
     error_type = st.session_state.get("agent_init_error_type")
     error_msg = st.session_state.get("agent_init_error")
 
@@ -457,7 +474,7 @@ if agent is None or agent_loop is None:
     else:
         st.error(
             f"⚠️ **Agent Initialization Failed**\n\n"
-            f"{error_msg or 'Please ensure MCP servers are running and try again.'}"
+            f"{error_msg or 'Please check your AI settings and try again.'}"
         )
         if st.button("🔄 Retry Agent Initialization"):
             init_agent.clear()
@@ -468,4 +485,4 @@ if agent is None or agent_loop is None:
     st.chat_input("Configure your LLM provider in the sidebar to start chatting...", disabled=True)
 else:
     # Handle user input when agent is ready
-    handle_user_input(agent, agent_loop)
+    handle_user_input(agent)

@@ -94,12 +94,14 @@ MediaMCP uses a hybrid model that balances privacy and power:
   - 📸 **Photo details**: camera info, dates, and GPS-based location lookup
   - 📄 **Document reading**: PDFs, office files, spreadsheets, presentations, notebooks, archives, and code/text
   - 🔌 **Multiple AI providers**: OpenAI, Anthropic, Google, Groq, OpenRouter, Ollama, or custom endpoints, with optional vision model
+  - 🧩 **Modular MCP servers**: switch servers or single tools on and off, and add your own
+  - 👀 **Direct image input**: attached images go straight to chat models that can see them
+  - 📰 **Web page reading**: pages fetched as clean Markdown and cached for a day
 
 #### 🔜 **In Progress & Future Goals**
 
   - 🗂️ **Automatic organization**: suggest folder placements by photo content, e.g. grouping vacation photos by city
   - 🎬 **Video understanding**: content search, keyframe extraction, and scene detection
-  - 🔌 **Attach your own MCP servers**: connect external or custom MCP tools to extend what the assistant can do
 
 -----
 
@@ -134,28 +136,12 @@ uv sync
 
 ### 4\. Run the Application 🚀
 
-You have two ways to run the application.
-
-#### Option 1: Easy Start (Recommended)
-
-For a quick and easy start, use the launch script. This starts all necessary servers and the client application together in a single terminal:
-
 ```bash
 uv run launch.py
-# or: python launch.py
+# or: streamlit run app.py
 ```
 
-#### Option 2: Manual Launch (For Development)
-
-If you are developing and need to see the logs for each process separately, run the servers and the client in three different terminals:
-
-> **⚠️ Important**: Make sure you are in the project root directory in each terminal.
-
-| Terminal 1: File Ops Server  | Terminal 2: Web Search Server  | Terminal 3: Client App |
-| ---------------------------- | ------------------------------ | ---------------------- |
-| `python -m servers.file_ops` | `python -m servers.search_web` | `streamlit run app.py` |
-
------
+The app starts its MCP servers itself, so there is nothing else to run.
 
 The **MediaMCP chat interface** will open in your browser at `http://localhost:8501`. 🎉
 
@@ -173,6 +159,32 @@ No `.env` file is required! All settings and credentials are managed directly th
 All choices and keys are saved locally in `config/config.json`.
 
 > **💡 Note**: Standard environment variables (e.g. `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `GROQ_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`) are still supported as optional fallbacks if you prefer them.
+
+### 6\. MCP Servers & Tools 🔌
+
+Open **🔌 Tools** in the sidebar to choose what the assistant can use. Changes apply straight away.
+
+| Built-in server | What it does |
+| --- | --- |
+| 📂 Files | Browse, read, search and organise files in your allowed folders |
+| 🖼️ Images | Search photos by description, similarity or metadata, and inspect them |
+| 🌐 Web Search | Search the web and read pages |
+
+  - **Switch a server on or off** with its toggle, or open its tool list to switch off single tools, e.g. `delete`.
+  - **Add your own** under **➕ Add a server**: a URL (streamable HTTP), a local command (stdio), or the `mcpServers` JSON from the server's instructions.
+
+> **⚠️ Important**: A command you add runs on your computer with your permissions. Only add servers you trust.
+
+Settings are saved in `config/mcp_servers.json`, which can hold keys and is ignored by git. The assistant's file tools can't open the `config` folder.
+
+**For developers**: each built-in server is one file in `servers/`, listed in `servers/registry.py`. To run one on its own, or use it from another MCP client:
+
+```bash
+python -m servers files            # streamable HTTP at http://127.0.0.1:8101/mcp
+python -m servers files --stdio    # stdio, e.g. for Claude Desktop
+```
+
+Run the tests with `python -m unittest discover -s tests`.
 
 -----
 

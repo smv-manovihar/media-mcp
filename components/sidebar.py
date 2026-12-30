@@ -7,8 +7,12 @@ from config.settings import (
     save_config,
     DEFAULT_EXCLUSIONS,
     PROVIDER_DEFAULTS,
+    WEB_CACHE_DIR,
     fetch_provider_models,
 )
+from client.agent import get_hub
+from client.image_input import detect_image_support
+from components.mcp_settings import render_mcp_settings
 from utils.fileops_utils import scan_files
 from utils.background_tasks import scan_manager
 from utils import chat_store
@@ -147,12 +151,15 @@ def manage_sidebar():
         if view == "chats":
             # AI / Folders shortcuts sit at the very top, above the Chats header.
             with st.container(key="sidebar_header_toolbar"):
-                col_ai, col_media = st.columns(2, gap="small")
+                col_ai, col_media, col_mcp = st.columns(3, gap="small")
                 if col_ai.button("🧠 AI", key="btn_toggle_to_ai_settings", help="AI Provider & Model Settings", width="stretch"):
                     st.session_state.sidebar_view = "ai_settings"
                     st.rerun()
                 if col_media.button("📁 Folders", key="btn_toggle_to_media_settings", help="Media Paths & Indexing", width="stretch"):
                     st.session_state.sidebar_view = "media_settings"
+                    st.rerun()
+                if col_mcp.button("🔌 Tools", key="btn_toggle_to_mcp_settings", help="MCP Servers & Tools", width="stretch"):
+                    st.session_state.sidebar_view = "mcp_settings"
                     st.rerun()
 
             st.subheader("💬 Chats")
@@ -253,6 +260,14 @@ def manage_sidebar():
             st.subheader("📁 Paths & Rules")
 
             _render_media_settings()
+
+        elif view == "mcp_settings":
+            if st.button("⬅️ Back to Chats", key="btn_back_from_mcp", help="Back to Chats", width="stretch"):
+                st.session_state.sidebar_view = "chats"
+                st.rerun()
+            st.subheader("🔌 MCP Servers")
+
+            render_mcp_settings(get_hub())
 
 
 def _render_ai_settings():
@@ -561,7 +576,30 @@ def _render_ai_settings():
     if vision_provider_saved not in provider_keys:
         vision_provider_saved = active_provider
     with st.expander("👁️ Visual AI", expanded=vision_enabled_current):
-        st.caption("Vision-capable model used by `inspect_image`.")
+        def _on_image_input_change():
+            cfg = load_config()
+            cfg.llm_image_input = st.session_state["sidebar_image_input"]
+            _persist_config(cfg)
+
+        image_inputs = {"auto": "Automatic", "always": "Always", "never": "Never"}
+        image_input = st.selectbox(
+            "Show attached images to the chat model",
+            options=list(image_inputs),
+            index=list(image_inputs).index(config.llm_image_input),
+            format_func=image_inputs.get,
+            key="sidebar_image_input",
+            help="Automatic does it when the model can see images. Choose Always if yours can but isn't recognised.",
+            on_change=_on_image_input_change,
+        )
+        if image_input == "auto" and config.llm_model:
+            st.caption({
+                True: f"✓ `{config.llm_model}` sees attached images directly.",
+                False: f"`{config.llm_model}` can't see images, so it uses `inspect_image`.",
+                None: f"Can't tell if `{config.llm_model}` sees images, so it uses `inspect_image`.",
+            }[detect_image_support(config)])
+
+        st.markdown("---")
+        st.caption("Vision-capable model used by `inspect_image`, for photos the assistant finds on disk and for chat models that can't see images.")
 
         def _on_vision_toggle():
             cfg = load_config()
@@ -884,7 +922,7 @@ def _render_media_settings():
 
         if st.button("🔄 Scan Files", key="btn_scan_allowed", width="stretch", type="primary",
                      help="Scan all allowed folders (uploads + custom paths)."):
-            valid = [str(p) for p in config.allowed_paths if os.path.isdir(str(p))]
+            valid = [str(p) for p in config.allowed_paths if os.path.isdir(str(p)) and p != WEB_CACHE_DIR]
             if not valid:
                 st.toast("No valid directories to scan.")
             elif scan_manager.is_running():

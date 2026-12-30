@@ -1,7 +1,7 @@
+"""Web server: search the web and extract readable content from pages."""
 from __future__ import annotations
 import time
 import traceback
-import requests
 import nltk
 import re
 import math
@@ -9,11 +9,14 @@ from datetime import datetime
 from bs4 import BeautifulSoup
 from ddgs import DDGS
 from urllib.parse import urlparse
-from typing import Dict, Any, Generator, List, Tuple
-from mcp.server.fastmcp import FastMCP
+from typing import Dict, Any, Generator, List, Literal, Tuple
+from mcp.server import MCPServer
+
+from servers.access import READ_ONLY
+from utils import web_pages
 
 
-mcp = FastMCP("web_search_scraper", port=8001)
+mcp = MCPServer("web", title="Web Search", log_level="WARNING")
 
 
 # --- NLTK Setup ---
@@ -34,9 +37,6 @@ from nltk.corpus import stopwords
 
 
 # --- Configuration ---
-DEFAULT_USER_AGENT = (
-    "Mozilla/5.0 (compatible; MyWebScraper/1.0; +http://mywebsite.com/bot)"
-)
 DEFAULT_TIMEOUT = 10
 MIN_DELAY_BETWEEN_REQUESTS = 1.0
 
@@ -86,7 +86,7 @@ STOPWORDS = set(stopwords.words("english"))
 
 
 # --- Agent Tools ---
-@mcp.tool("current_datetime")
+@mcp.tool(annotations=READ_ONLY)
 def current_datetime():
     """Get the current date and time."""
     return {"date": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
@@ -115,7 +115,7 @@ def search_web(query: str, max_results: int = 10) -> Dict[str, Any]:
         }
 
 
-@mcp.tool("extract_relevant_content")
+@mcp.tool(annotations=READ_ONLY)
 def extract_relevant_content(
     url: str, query: str, max_chars: int = MAX_EXTRACT_CHARS
 ) -> Dict[str, Any]:
@@ -126,11 +126,8 @@ def extract_relevant_content(
     print(f"-> Extracting content from '{url}'")
     try:
         _enforce_request_delay(url)
-        headers = {"User-Agent": DEFAULT_USER_AGENT}
-        response = requests.get(url, headers=headers, timeout=DEFAULT_TIMEOUT)
-        response.raise_for_status()
-
-        soup = BeautifulSoup(response.text, "html.parser")
+        body, _, charset, _ = web_pages.download(url)
+        soup = BeautifulSoup(body, "html.parser", from_encoding=charset or None)
 
         # Remove non-content tags
         tags_to_remove = [
@@ -195,13 +192,60 @@ def extract_relevant_content(
 
         return {"url": url, "content": final_text.strip()}
 
-    except requests.exceptions.RequestException as e:
-        return {"error": f"Network error: {str(e)}"}
+    except web_pages.PageError as e:
+        return {"error": str(e)}
     except Exception as e:
         return {"error": f"Extraction failed: {str(e)}"}
 
 
-@mcp.tool("web_search")
+@mcp.tool(annotations=READ_ONLY)
+def web_fetch(
+    url: str,
+    format: Literal["markdown", "text", "html"] = "markdown",
+    start: int = 0,
+    max_chars: int = 2000,
+    refresh: bool = False,
+) -> Dict[str, Any]:
+    """
+    Fetch a web page without menus, scripts and other clutter. Use this to read a page
+    in full; use extract_relevant_content for a quick answer from it.
+    The whole page is saved to a file and only one part is returned at a time.
+    To read more, call this again with the same url and format and 'start' set to
+    'next_start' or to the start of a section. The saved file also works with read_file.
+    Args:
+    - url (str, required): Address of the page.
+    - format (str, optional): 'markdown' (default), 'text' or 'html' (cleaned HTML).
+    - start (int, optional): Character to start reading from (default: 0).
+    - max_chars (int, optional): Characters to return, 200-4000 (default: 2000).
+    - refresh (bool, optional): Download again instead of using the saved copy.
+    Returns: Dict with 'content', 'next_start' (null at the end), 'total_chars', 'file',
+      'expires' (when the file is deleted), and on the first part of a markdown page
+      'sections' (headings and where they start).
+    """
+    try:
+        file, text = web_pages.get_page(url, format, refresh)
+        start = max(0, start)
+        end = start + max(200, min(max_chars, 4000))
+        expires = file.stat().st_mtime + web_pages.CACHE_SECONDS
+        result = {
+            "url": url,
+            "content": text[start:end],
+            "start": start,
+            "next_start": end if end < len(text) else None,
+            "total_chars": len(text),
+            "file": str(file),
+            "expires": datetime.fromtimestamp(expires).strftime("%Y-%m-%d %H:%M"),
+        }
+        if format == "markdown" and start == 0 and end < len(text):
+            result["sections"] = web_pages.find_sections(text)
+        return result
+    except web_pages.PageError as e:
+        return {"error": str(e)}
+    except Exception as e:
+        return {"error": f"web_fetch failed: {str(e)}"}
+
+
+@mcp.tool(annotations=READ_ONLY)
 def web_search(
     query: str,
     max_results: int = 3,
@@ -359,10 +403,5 @@ def web_search(
         return {"error": f"web_search failed: {str(e)}"}
 
 
-if __name__ == "__main__":
-    try:
-        mcp.run(transport="streamable-http")
-    except ConnectionResetError:
-        pass
-    except Exception as e:
-        print(f"Server error: {e}")
+# Pages that expired while the app was closed.
+web_pages.remove_expired()

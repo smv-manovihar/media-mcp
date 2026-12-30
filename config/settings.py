@@ -1,5 +1,6 @@
 import json
 import fnmatch
+import os
 import re
 from pathlib import Path, PurePath
 from dataclasses import dataclass, field
@@ -11,7 +12,10 @@ PROJECT_ROOT = CONFIG_DIR.parent
 CONFIG_FILE_PATH = CONFIG_DIR / "config.json"
 DEFAULT_UPLOADS_DIR = PROJECT_ROOT / "uploads"
 
-DEFAULT_ALLOWED_PATHS: List[Path] = [DEFAULT_UPLOADS_DIR]
+# Pages saved by the web_fetch tool, readable so the agent can look further into them.
+WEB_CACHE_DIR = PROJECT_ROOT / "cache" / "web"
+
+DEFAULT_ALLOWED_PATHS: List[Path] = [DEFAULT_UPLOADS_DIR, WEB_CACHE_DIR]
 DEFAULT_MEDIA_INDEX_PATHS: List[Path] = []
 DEFAULT_EXCLUSIONS = [
     # --- Dev caches, virtual environments, and dependencies ---
@@ -385,6 +389,8 @@ class Config:
     llm_models: dict = field(default_factory=dict)
     llm_custom_instructions: str = ""
     llm_system_prompt: str = ""
+    # Send attached images to the chat model: "auto", "always" or "never".
+    llm_image_input: str = "auto"
 
     # Vision Model Settings (for inspect_image tool)
     vision_provider: str = ""
@@ -485,6 +491,7 @@ class Config:
                 "models": getattr(self, "llm_models", {}),
                 "custom_instructions": self.llm_custom_instructions,
                 "system_prompt": self.llm_custom_instructions,
+                "image_input": self.llm_image_input,
                 "vision_provider": self.vision_provider,
                 "vision_model": self.vision_model,
                 "vision_enabled": self.vision_enabled,
@@ -557,6 +564,11 @@ class Config:
             llm_models=llm_models,
             llm_custom_instructions=custom_instructions,
             llm_system_prompt=custom_instructions,
+            llm_image_input=(
+                llm_data.get("image_input")
+                if llm_data.get("image_input") in ("always", "never")
+                else "auto"
+            ),
             vision_provider=llm_data.get("vision_provider", "") or "",
             vision_model=llm_data.get("vision_model", ""),
             vision_enabled=bool(llm_data.get("vision_enabled", False)),
@@ -564,6 +576,13 @@ class Config:
 
 
 # --- Utility Functions ---
+def resolve_api_key(config: "Config", provider: str) -> str:
+    """The provider's saved API key, or else the one from its environment variable."""
+    env_var = PROVIDER_DEFAULTS.get(provider, PROVIDER_DEFAULTS["custom"])["env_key"]
+    saved = config.get_api_key_for_provider(provider)
+    return (saved or (os.getenv(env_var) if env_var else "") or "").strip()
+
+
 def _ensure_config_file() -> None:
     """
     Ensures the config file and default directories exist. Creates a config

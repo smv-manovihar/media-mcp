@@ -1,17 +1,9 @@
 import streamlit as st
 import os
-import asyncio
 from dotenv import load_dotenv
-from tenacity import (
-    retry,
-    stop_after_attempt,
-    wait_exponential,
-    retry_if_exception_type,
-)
-from requests.exceptions import RequestException
 
 from langchain.agents import create_agent
-from langchain_mcp_adapters.client import MultiServerMCPClient
+from client.mcp_hub import McpHub
 from config.settings import load_config, PROVIDER_DEFAULTS
 
 
@@ -143,84 +135,29 @@ def config_fingerprint(config) -> tuple:
     )
 
 
+@st.cache_resource(show_spinner=False, on_release=McpHub.close)
+def get_hub() -> McpHub:
+    """The one set of MCP connections, shared by every browser tab."""
+    return McpHub()
+
+
 @st.cache_resource(ttl=3600)
 def init_agent(cache_key=None):
     """
-    Initialize the MCP client, tools, and the conversational ReAct agent.
-    This function is cached to prevent re-initialization on every interaction.
+    Build the agent from the configured model and the connected servers' tools.
+    Returns None, after showing why, when the model isn't set up yet.
     NOTE: `cache_key` must NOT start with underscore — Streamlit skips hashing
     underscore-prefixed args, which previously caused stale provider reuse
-    (e.g. stuck on Gemini after switching to Groq). Pass config_fingerprint().
-    The event loop is kept open for use in chat.py and closed on cache cleanup.
+    (e.g. stuck on Gemini after switching to Groq). Pass config_fingerprint()
+    together with the hub's version.
     """
     load_dotenv()
-    loop = None
     try:
         config = load_config()
-        print(f"[init_agent] provider={config.llm_provider} model={config.llm_model} cache_key={cache_key}")
-
-        # Define server configurations
-        servers = {
-            "file_management": {
-                "url": "http://localhost:8000/mcp",
-                "transport": "streamable_http",
-                "timeout": 10,
-            },
-            "web_search_scraper": {
-                "url": "http://localhost:8001/mcp",
-                "transport": "streamable_http",
-                "timeout": 10,
-            },
-        }
-
-        # Configure the client with retry logic
-        @retry(
-            stop=stop_after_attempt(3),
-            wait=wait_exponential(multiplier=1, min=4, max=10),
-            retry=retry_if_exception_type(RequestException),
-        )
-        async def get_tools_with_retry(client):
-            return await client.get_tools()
-
-        # Initialize client
-        client = MultiServerMCPClient(servers)
-
-        # Set up event loop
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        tools = loop.run_until_complete(get_tools_with_retry(client))
-
-        if not tools:
-            st.error("Failed to fetch any tools from the MCP servers after retries. Ensure file_ops and search_web servers are running.")
-            return None, None
-
-        # Initialize the configured language model
-        try:
-            model = get_llm_model(config)
-        except ValueError as e:
-            st.warning(f"⚠️ {e}")
-            return None, None
-
-        # Create the ReAct agent
-        agent = create_agent(
-            model=model,
-            tools=tools,
-        )
-
-        return agent, loop
-
+        print(f"[init_agent] provider={config.llm_provider} model={config.llm_model}")
+        return create_agent(model=get_llm_model(config), tools=get_hub().tools())
+    except ValueError as e:
+        st.warning(f"⚠️ {e}")
     except Exception as e:
-        st.error(f"Failed to initialize agent. Is an MCP server running? Error: {e}")
-        if loop and not loop.is_closed():
-            loop.close()
-        return None, None
-
-
-def _cleanup_agent(agent_executor, loop):
-    """Cleanup function to close the event loop when the cache is cleared."""
-    if loop and not loop.is_closed():
-        loop.close()
-
-
-# Register cleanup callback with cache_resource
-init_agent.cleanup = _cleanup_agent
+        st.error(f"Failed to initialize agent: {e}")
+    return None

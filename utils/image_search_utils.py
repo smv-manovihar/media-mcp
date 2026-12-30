@@ -9,7 +9,7 @@ from tqdm import tqdm
 from transformers import AutoProcessor, AutoModel
 from transformers.utils import logging as hf_logging
 
-from utils import exif_utils, database
+from utils import exif_utils, database, file_index
 from helpers.helpers import sha256_file, list_images, get_file_type
 from config.settings import (
     load_config,
@@ -127,6 +127,42 @@ def embed(paths: List[str], batch: int = 32) -> np.ndarray:
     return np.zeros((0, hidden_size))
 
 
+def _embed_missing(cur, paths: List[str], progress_callback: Any, cancel_event: Any) -> int:
+    """
+    Make every scanned image searchable that isn't yet: edited ones, whose old
+    vector no longer applies, and any that an earlier scan couldn't finish.
+    Works one image at a time, so an unreadable one can't hold up the others.
+    Returns how many failed.
+    """
+    images = {}  # Hash -> path. Copies share a hash, so one of them is enough.
+    for path in paths:
+        cur.execute("SELECT hash FROM files WHERE path=? AND file_type='image'", (path,))
+        for (file_hash,) in cur.fetchall():
+            images[file_hash] = path
+
+    hashes = list(images)
+    for i in range(0, len(hashes), 500):
+        with database.chroma_lock:
+            found = database.chroma_coll.get(ids=hashes[i : i + 500], include=[])["ids"]
+        for file_hash in found:
+            images.pop(file_hash, None)
+
+    failed = 0
+    for number, (file_hash, path) in enumerate(images.items(), 1):
+        if cancel_event and cancel_event.is_set():
+            break
+        if progress_callback:
+            progress_callback(number, len(images), f"Analysing changed images ({number}/{len(images)})")
+        try:
+            vectors = embed([path])
+            with database.chroma_lock:
+                database.chroma_coll.upsert(ids=[file_hash], embeddings=vectors)
+        except Exception as error:
+            print(f"[index] Couldn't analyse {path}: {error}")
+            failed += 1
+    return failed
+
+
 def scan_images(
     scan_paths: List[str],
     verbose: bool = False,
@@ -181,6 +217,7 @@ def scan_images(
         allowed_images.append(fp)
 
     new_paths, new_hashes, new_metadata = [], [], []
+    replaced_hashes = []  # Old content of images that were edited.
     updated = 0
     skipped_for_error = 0
     reindexed_count = 0
@@ -198,7 +235,6 @@ def scan_images(
         # Fetch all image records once
         cur.execute("SELECT hash, path, id FROM files WHERE file_type = 'image'")
         db_records = cur.fetchall()
-        known_hashes = {rec[0]: (rec[1], rec[2]) for rec in db_records}
         known_paths = {rec[1]: (rec[0], rec[2]) for rec in db_records}
         db_paths = set(known_paths.keys())
 
@@ -213,49 +249,38 @@ def scan_images(
         # Pruning: global deletions + local/global exclusions.
         # Existence is checked before exclusions so missing files
         # short-circuit to "deleted" without running the exclusion matcher.
-        to_prune: List[tuple[str, str]] = []
+        to_prune: List[tuple[str, str]] = []  # (path, reason)
         if prune:
             # Global prune: check all DB records
-            for h, (p, file_id) in known_hashes.items():
+            for p in known_paths:
                 abs_p = os.path.abspath(p)
                 if not os.path.exists(abs_p):
-                    to_prune.append((h, "deleted"))
+                    to_prune.append((p, "deleted"))
                     continue
                 if _excluded(abs_p):
-                    to_prune.append((h, "excluded"))
+                    to_prune.append((p, "excluded"))
         else:
             candidates_deleted = db_paths - found_paths_on_disk
             for path in candidates_deleted:
                 if not os.path.exists(path):
-                    h = known_paths[path][0]
-                    to_prune.append((h, "deleted"))
+                    to_prune.append((path, "deleted"))
 
             # Local exclusions: only on paths found in scan
             local_paths_to_check = db_paths & found_paths_on_disk
             for path in local_paths_to_check:
                 if _excluded(path):
-                    h = known_paths[path][0]
-                    to_prune.append((h, "excluded"))
+                    to_prune.append((path, "excluded"))
 
         if to_prune:
-            hashes_to_delete = list(set(h for h, _ in to_prune))
-            with database.chroma_lock:
-                try:
-                    database.chroma_coll.delete(ids=hashes_to_delete)
-                except Exception as e:
-                    if verbose:
-                        print(f"⚠️ Warning: Failed to delete vectors from Chroma: {e}")
             try:
-                cur.executemany(
-                    "DELETE FROM files WHERE hash=?", [(h,) for h in hashes_to_delete]
-                )
+                file_index.remove_entries(cur, [path for path, _ in to_prune])
                 pruned_deleted = sum(1 for _, reason in to_prune if reason == "deleted")
                 pruned_excluded = sum(
                     1 for _, reason in to_prune if reason == "excluded"
                 )
                 if verbose:
                     print(
-                        f"✓ Pruned {len(hashes_to_delete)} records (deleted: {pruned_deleted}, excluded: {pruned_excluded})"
+                        f"✓ Pruned {len(to_prune)} records (deleted: {pruned_deleted}, excluded: {pruned_excluded})"
                     )
             except Exception as e:
                 if verbose:
@@ -263,10 +288,8 @@ def scan_images(
                 return {"success": False, "error": f"Pruning failed: {str(e)}"}
 
         # Update in-memory known maps
-        for h, _ in to_prune:
-            p, _ = known_hashes.pop(h, (None, None))
-            if p:
-                known_paths.pop(p, None)
+        for path, _ in to_prune:
+            known_paths.pop(path, None)
 
         # Scan allowed images
         total_allowed = len(allowed_images)
@@ -361,6 +384,7 @@ def scan_images(
                             ),
                         )
                         needs_meta_ids.discard(file_id)
+                        replaced_hashes.append(known_hash)
                         updated += 1
                     except Exception as e:
                         if verbose:
@@ -408,21 +432,9 @@ def scan_images(
                     except Exception as e:
                         if verbose:
                             print(f"⚠️ Failed to update metadata for image {fp}: {str(e)}")
-            elif h in known_hashes:
-                # Case 2: Hash known, file moved
-                try:
-                    cur.execute(
-                        "UPDATE files SET path=?, updated_at=? WHERE hash=?",
-                        (abs_fp, now, h),
-                    )
-                    updated += 1
-                except Exception as e:
-                    if verbose:
-                        print(f"⚠️ Failed to update moved image {fp}: {str(e)}")
-                    skipped_for_error += 1
-                    continue
             else:
-                # Case 3: New image
+                # Case 2: New path. A moved image counts as new too, because its
+                # old entry was pruned above; a copy gets an entry of its own.
                 new_paths.append(fp)
                 new_hashes.append(h)
                 new_metadata.append(metadata)
@@ -650,6 +662,14 @@ def scan_images(
                 if verbose:
                     print(f"⚠️ Error during reindexing: {e}")
                 skipped_for_error += len(missing_file_rows)
+
+        file_index.remove_unused_vectors(cur, set(replaced_hashes))
+        try:
+            skipped_for_error += _embed_missing(
+                cur, [os.path.abspath(p) for p in allowed_images], progress_callback, cancel_event
+            )
+        except Exception as e:
+            print(f"[index] Couldn't check for unsearchable images: {e}")
 
     return {
         "success": True,

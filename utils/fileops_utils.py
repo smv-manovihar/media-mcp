@@ -5,7 +5,7 @@ from typing import List, Dict, Any
 from pathlib import Path
 
 # Assume these helpers and utils are available from your project
-from utils import database
+from utils import database, file_index
 from helpers.helpers import sha256_file, list_all_files, get_file_type
 from config.settings import (
     load_config,
@@ -102,54 +102,38 @@ def scan_files(
         # rec: (hash, path, size, mtime, file_type)
         known_hashes = {rec[0]: rec[1] for rec in db_records}
         known_paths = {rec[1]: (rec[0], rec[2], rec[3]) for rec in db_records}
-        known_types = {rec[0]: rec[4] for rec in db_records}
         db_paths = set(known_paths.keys())
 
         # Collect records to prune.
         # Existence is checked before exclusions so missing files short-circuit
         # to "deleted" without running the (heavier) exclusion matcher.
-        to_prune: List[tuple[str, str]] = []
+        to_prune: List[tuple[str, str]] = []  # (path, reason)
         if prune:
             # Global prune: check all DB records
             for rec in db_records:
-                h, p = rec[0], rec[1]
+                p = rec[1]
                 abs_p = os.path.abspath(p)
                 if not os.path.exists(abs_p):
-                    to_prune.append((h, "deleted"))
+                    to_prune.append((p, "deleted"))
                     continue
                 if _excluded(abs_p):
-                    to_prune.append((h, "excluded"))
+                    to_prune.append((p, "excluded"))
         else:
             # Global deletions (like original)
             candidates_deleted = db_paths - found_paths_on_disk
             for path in candidates_deleted:
                 if not os.path.exists(path):
-                    h = known_paths[path][0]
-                    to_prune.append((h, "deleted"))
+                    to_prune.append((path, "deleted"))
 
             # Local exclusions: only on paths found in scan (existing and in scan_paths)
             local_paths_to_check = db_paths & found_paths_on_disk
             for path in local_paths_to_check:
                 if _excluded(path):
-                    h = known_paths[path][0]
-                    to_prune.append((h, "excluded"))
+                    to_prune.append((path, "excluded"))
 
         # Perform deletions if any.
-        # Chroma only stores image embeddings, so only image hashes are
-        # removed from the vector store — non-image prunes skip it entirely.
         if to_prune:
-            image_hashes = [h for h, _ in to_prune if known_types.get(h) == "image"]
-            if image_hashes:
-                with database.chroma_lock:
-                    try:
-                        database.chroma_coll.delete(ids=image_hashes)
-                    except Exception as e:
-                        if verbose:
-                            print(f"⚠️ Warning: failed to delete vectors from chroma: {e}")
-
-            cur.executemany(
-                "DELETE FROM files WHERE hash=?", [(h,) for h, _ in to_prune]
-            )
+            file_index.remove_entries(cur, [path for path, _ in to_prune])
             pruned_deleted = sum(1 for _, t in to_prune if t == "deleted")
             pruned_excluded = sum(1 for _, t in to_prune if t == "excluded")
             if verbose:
@@ -157,11 +141,10 @@ def scan_files(
                     f"✓ Pruned {len(to_prune)} DB records (deleted: {pruned_deleted}, excluded: {pruned_excluded})"
                 )
 
-        # Update in-memory known maps by removing pruned items
-        for h, _ in to_prune:
-            p = known_hashes.pop(h, None)
-            if p:
-                known_paths.pop(p, None)
+            # Update in-memory known maps by removing pruned items
+            for path, _ in to_prune:
+                known_paths.pop(path, None)
+            known_hashes = {rec[0]: path for path, rec in known_paths.items()}
 
         # Scan and process allowed files.
         # Fast path: single os.stat per file; skip sha256 when size+mtime match DB.
@@ -231,6 +214,14 @@ def scan_files(
                             "UPDATE files SET hash=?, file_size=?, updated_at=? WHERE path=?",
                             (h, file_size, now, abs_fp),
                         )
+                    # An edited image: drop what was known about the old
+                    # picture, so the next image scan analyses it again.
+                    cur.execute(
+                        "DELETE FROM images WHERE file_id = (SELECT id FROM files WHERE path=?)",
+                        (abs_fp,),
+                    )
+                    if get_file_type(abs_fp) == "image":
+                        file_index.remove_unused_vectors(cur, [old_h])
                     # keep in-memory maps consistent
                     known_hashes.pop(old_h, None)
                     known_paths[abs_fp] = (h, file_size, file_mtime)
@@ -281,9 +272,10 @@ def scan_files(
         # move — fall through to a normal insert instead of clobbering.
         for abs_fp, h, file_size, file_mtime in pending_moved:
             old_path = known_hashes.get(h)
-            if old_path is None or old_path == abs_fp:
+            if old_path == abs_fp:
                 continue
-            if old_path in known_paths and os.path.exists(old_path):
+            # None: the file it matched has changed since, so this one is new.
+            if old_path is None or (old_path in known_paths and os.path.exists(old_path)):
                 file_type = get_file_type(abs_fp)
                 if has_mtime_col:
                     new_files_data.append((h, abs_fp, file_type, file_size, file_mtime, now, now))
@@ -294,13 +286,13 @@ def scan_files(
                 continue
             if has_mtime_col:
                 cur.execute(
-                    "UPDATE files SET path=?, file_size=?, file_mtime=?, updated_at=? WHERE hash=?",
-                    (abs_fp, file_size, file_mtime, now, h),
+                    "UPDATE files SET path=?, file_size=?, file_mtime=?, updated_at=? WHERE path=?",
+                    (abs_fp, file_size, file_mtime, now, old_path),
                 )
             else:
                 cur.execute(
-                    "UPDATE files SET path=?, updated_at=? WHERE hash=?",
-                    (abs_fp, now, h),
+                    "UPDATE files SET path=?, updated_at=? WHERE path=?",
+                    (abs_fp, now, old_path),
                 )
             known_hashes[h] = abs_fp
             known_paths.pop(old_path, None)

@@ -2,17 +2,21 @@ import streamlit as st
 import asyncio
 import datetime
 import html
+import re
 import time
 from contextlib import aclosing, nullcontext
 import io
 from pathlib import Path
 from typing import Any, List, Dict, Optional
+from uuid import uuid4
 from PIL import Image, ImageOps
 from client.agent import get_hub
+from client.asking import Allowed, PageAsking, continue_after
 from client.chat_names import name_new_chat
 from client.capabilities import describe_for_user, list_capabilities
 from client.runner import Event, Run
 from client.segments import Photos, Text, split
+from components.change_card import ask_change
 from components.file_access import (
     allowed_in_chat,
     ask_permission,
@@ -23,6 +27,7 @@ from components.file_rows import CARD_WIDTH, render_file_row, total_size
 from components.tool_calls import render_thought_process
 from config.settings import load_config
 from helpers.helpers import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
+from servers import access
 from servers.access import allow_reading, can_read
 from utils import chat_store
 from utils.attachments import find_original, is_copy, save_copy
@@ -227,17 +232,48 @@ def choose_chat():
     sync_session_url(chat_id)
 
 
+_LINK_MARK = re.compile("\x00(\\d+)\x00")
+_CODE_PART = re.compile(r"(```.*?```|`[^`\n]+`)", re.DOTALL)
+
+
+def _without_html(text: str) -> str:
+    """
+    The model's text with no HTML left in it, for where HTML is allowed for the links.
+    Code shows "&lt;" as it is, so there a character that can't be seen breaks the tag.
+    Both are harmless if this and Markdown disagree about what is code.
+    """
+    parts = _CODE_PART.split(text)
+    parts[::2] = [part.replace("<", "&lt;") for part in parts[::2]]
+    parts[1::2] = [part.replace("<", "<\u200b") for part in parts[1::2]]
+    return "".join(parts)
+
+
 def _render_content(content: str) -> None:
     """An answer: its text, with photos in a grid and videos where they are mentioned."""
-    for segment in split(content, _file_link):
+    links: List[str] = []
+
+    def mark(action: str, path: Path) -> str:
+        links.append(_file_link(action, path))
+        return f"\x00{len(links) - 1}\x00"
+
+    for segment in split((content or "").replace("\x00", ""), mark):
         if isinstance(segment, Text):
             # Links to files need HTML; other text keeps safe escaping.
-            st.markdown(segment.text, unsafe_allow_html="mediamcp-file-link" in segment.text)
+            if _LINK_MARK.search(segment.text):
+                text = _LINK_MARK.sub(lambda m: links[int(m[1])], _without_html(segment.text))
+                st.markdown(text, unsafe_allow_html=True)
+            else:
+                st.markdown(segment.text)
         elif isinstance(segment, Photos):
             if segment.missing:
                 st.caption(f"ℹ️ *{segment.missing} referenced image(s) not found on disk.*")
-            if segment.paths:
-                _render_image_grid([str(path) for path in segment.paths], num_cols=3)
+            shown_paths = [str(path) for path in segment.paths if can_open(path)]
+            if len(shown_paths) < len(segment.paths):
+                st.caption(f"ℹ️ *{len(segment.paths) - len(shown_paths)} image(s) outside the allowed folders.*")
+            if shown_paths:
+                _render_image_grid(shown_paths, num_cols=3)
+        elif segment.exists and not can_open(segment.path):
+            st.caption("ℹ️ *A video outside the allowed folders.*")
         elif segment.exists:
             with st.columns(2)[0]:
                 _render_video_player(str(segment.path))
@@ -377,6 +413,13 @@ def handle_user_input(agent: Any, welcome: Any, chat: Any, retry_spot: Any = Non
     )
 
     chat_id = st.session_state.get("active_session_id")
+    pending = st.session_state.get("waiting_change")
+    if pending and (user_input or pending["chat_id"] != chat_id):
+        del st.session_state["waiting_change"]  # Nothing happens without their yes.
+        pending = None
+    if pending and st.session_state.messages and st.session_state.messages[-1].get("failed"):
+        _show_change(agent, chat, pending)
+        return
     if not user_input:
         waiting = st.session_state.get("waiting_message")
         if waiting and waiting["chat_id"] != chat_id:
@@ -403,6 +446,7 @@ def handle_user_input(agent: Any, welcome: Any, chat: Any, retry_spot: Any = Non
             _show_retry(retry_spot, chat_id)
         return
     st.session_state.pop("waiting_message", None)
+    st.session_state.pop("chosen_change", None)
 
     files = getattr(user_input, "files", []) or []
     prompt = (getattr(user_input, "text", "") or "").strip()
@@ -431,6 +475,22 @@ def handle_user_input(agent: Any, welcome: Any, chat: Any, retry_spot: Any = Non
         st.rerun()
     with chat:
         _send_message(agent, prompt, saved_paths, mentioned, ask, "no")
+
+
+def _show_change(agent: Any, chat: Any, pending: Dict[str, Any]) -> None:
+    """Ask about the change that the last answer waits for, and go on with what the user chose."""
+    card = st.empty()
+    with card.container():
+        agreed = ask_change(pending["waits"].change)
+    if agreed is None:
+        return
+    card.empty()
+    del st.session_state["waiting_change"]
+    st.session_state.chosen_change = (pending["chat_id"], pending["waits"], agreed)
+    _prepare_retry(pending["chat_id"])
+    st.session_state.pop("retry_chat", None)
+    with chat:
+        _retry(agent, pending["chat_id"])
 
 
 def _locate(uploaded_file: Any, until: float = float("inf")) -> Path:
@@ -704,7 +764,18 @@ def _process_agent_response(agent: Any, resume: Optional[Dict[str, Any]] = None)
     which is replaced by one that goes on after its steps.
     """
     messages = st.session_state.messages
-    run = Run(agent, st.session_state.get("active_session_id"), messages, resume)
+    chat_id = st.session_state.get("active_session_id")
+    chosen_in, waited, agreed = st.session_state.pop("chosen_change", (None, None, False))
+    if chosen_in != chat_id or not resume:
+        waited = None  # A choice counts only for the answer that asked.
+    if waited:
+        resume = continue_after(resume, waited, agreed)
+    answer_id = uuid4().hex
+    asking = PageAsking(
+        answer_id, (messages[-1].get("id") or "") if messages else "",
+        Allowed.in_chat(chat_id) if chat_id else None, is_this_computer(), waited, agreed,
+    )
+    run = Run(agent, chat_id, messages, resume, asking=asking)
     with st.chat_message("assistant"):
         live = _LiveAnswer(run)
 
@@ -719,8 +790,17 @@ def _process_agent_response(agent: Any, resume: Optional[Dict[str, Any]] = None)
                         await events.athrow(error)
 
         try:
-            _run_coro_in_fresh_loop(follow())
+            with access.answering(answer_id):
+                if asking.folder:
+                    access.open_folder(answer_id, asking.folder)
+                _run_coro_in_fresh_loop(follow())
         finally:
+            if run.waits and run.message:
+                # Told to the model if the card is lost, such as by a reload, and it is retried.
+                run.message["steps"] = continue_after(run.message, run.waits, None)["steps"]
+                if run.message.get("id"):
+                    chat_store.mark_failed(run.message["id"], run.message["steps"])
+                st.session_state.waiting_change = {"chat_id": chat_id, "waits": run.waits}
             if run.message:
                 messages.append(run.message)
                 live.finish(run.message)

@@ -352,7 +352,7 @@ class AskingTest(unittest.TestCase):
 
     # --- Without someone to ask ---
 
-    def test_the_current_app_works_as_before(self):
+    def test_without_anyone_to_ask_nothing_changes(self):
         offered = []
 
         class Tools(Model):
@@ -370,7 +370,8 @@ class AskingTest(unittest.TestCase):
         agent = create_agent(model, [note, ask_user], middleware=[AskFirst()], context_schema=ChatContext)
         result = asyncio.run(agent.ainvoke({"messages": [HumanMessage("Hi")]}, context=ChatContext()))
         self.assertIn("Ask in your answer", str(result["messages"]))
-        self.assertEqual((self.done, offered[-1]), (["text 1"], ["note"]))
+        self.assertIn("nobody who can say yes", str(result["messages"]))
+        self.assertEqual((self.done, offered[-1]), ([], ["note"]))
 
     def test_who_gets_what_it_reads(self):
         config = Config(llm_provider="ollama")

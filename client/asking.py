@@ -30,6 +30,7 @@ from pydantic import BaseModel, BeforeValidator, Field
 
 from client import always, permissions, working_folder
 from client.direct_images import ChatContext
+from client.resume import load_steps, save_steps
 from config.settings import PROVIDER_DEFAULTS, load_config
 from helpers.helpers import IMAGE_EXTENSIONS
 from servers import access
@@ -57,6 +58,10 @@ _NOT_ALLOWED = (
     "This wasn't done, because this chat only does what the user has allowed before, and this isn't allowed. "
     "Don't try it in another way. Say what you would do, and that they can choose another mode next to the message field."
 )
+_NO_ONE_TO_ASK = "This wasn't done, because there is nobody who can say yes to it here."
+_HELD = "This wasn't run, because another change waits for the user's yes. Call it again when you go on."
+_UNASKED = "This wasn't run: it needs the user's yes. Call it again, and they are asked."
+_AGREED = "The user has now said yes. Call this again now, with exactly the same arguments."
 _SKIPPED = "The user skipped this. Go on with what is most likely right and say what you assumed, or stop here."
 
 
@@ -105,6 +110,18 @@ class _Waiting:
     given: bool = False
 
 
+class NeedsYes(Exception):
+    """
+    A change that can't go on until the user has said yes, where the answer can't wait for that.
+    It ends the answer, which is continued once they have chosen.
+    """
+
+    def __init__(self, name: str, args: Dict[str, Any], change: Dict[str, Any]):
+        super().__init__("A change waits for the user's yes.")
+        self.name, self.call_args, self.change = name, args, change  # Exception has its own "args".
+        self.call_id = ""
+
+
 class Asking:
     """
     What one answer asks the user, one thing at a time. The answer waits on its own event
@@ -112,6 +129,8 @@ class Asking:
 
     `here` says that the user sits at this computer. Only then more files can be opened up.
     """
+
+    can_ask_questions = True  # Whether the assistant is offered ask_user.
 
     def __init__(self, answer: str, message: str = "", allowed: Optional[Allowed] = None, here: bool = True):
         self._answer = answer
@@ -277,6 +296,63 @@ class Asking:
         return _NO
 
 
+class PageAsking(Asking):
+    """
+    For a page that can't wait while an answer runs, which is the Streamlit app. The rules for
+    changes are the same, but instead of waiting it raises NeedsYes. The user's choice goes to
+    the Asking of the answer that goes on, see `continue_after`. Such a page asks nothing else:
+    there are no questions, and files outside the folders are refused by the tools.
+    """
+
+    can_ask_questions = False
+
+    def __init__(
+        self, answer: str, message: str = "", allowed: Optional[Allowed] = None, here: bool = True,
+        waited: Optional[NeedsYes] = None, agreed: bool = False,
+    ):
+        super().__init__(answer, message, allowed, here)
+        self._call: tuple = ()
+        self._halted = False
+        self._yes = None  # For one call, with these arguments, if it still does what the user saw.
+        if waited and agreed:
+            self._yes = (waited.name, waited.call_args, _what_it_says(waited.change))
+        elif waited:
+            self._said_no.append((waited.name, waited.call_args))
+
+    @property
+    def asks_to_read(self) -> bool:
+        return False
+
+    async def _may_change(self, name: str, args: Dict[str, Any], only_looks: bool, builtin: bool) -> Optional[str]:
+        if self._halted and not only_looks:
+            return _HELD
+        self._call = (name, args)  # One at a time, see permission().
+        return await super()._may_change(name, args, only_looks, builtin)
+
+    async def ask(self, kind: str, **details: Any) -> Dict[str, Any]:
+        yes = (*self._call, _what_it_says(details))
+        if self._yes == yes:
+            self._yes = None
+            return {"choice": "once"}
+        self._halted = True
+        raise NeedsYes(*self._call, details)
+
+
+def continue_after(failed: Dict[str, Any], waited: NeedsYes, agreed: Optional[bool]) -> Dict[str, Any]:
+    """
+    The paused answer, with what the model is told about the call that waited when it goes on.
+    Without `agreed`, the user hasn't chosen yet.
+    """
+    steps = load_steps(failed.get("steps"), True)
+    result = _AGREED if agreed else _UNASKED if agreed is None else _NO
+    steps = [
+        step.model_copy(update={"content": result})
+        if isinstance(step, ToolMessage) and step.tool_call_id == waited.call_id else step
+        for step in steps
+    ]
+    return {**failed, "steps": save_steps(steps)}
+
+
 def _what_it_says(change: Dict[str, Any]) -> str:
     """To compare two of them. How far it got with counting a huge folder says nothing."""
     return re.sub(r"more than [\d,]+", "more than", repr(sorted(change.items())))
@@ -411,7 +487,8 @@ class AskFirst(AgentMiddleware):
     """Asks the user before a tool changes something or reads outside the allowed folders."""
 
     async def awrap_model_call(self, request, handler):
-        if not _asking(request):
+        asking = _asking(request)
+        if not asking or not asking.can_ask_questions:
             tools = [t for t in request.tools if getattr(t, "name", "") != ASK_TOOL]
             request = request.override(tools=tools)
         return await handler(request)
@@ -422,18 +499,26 @@ class AskFirst(AgentMiddleware):
 
         call, asking = request.tool_call, _asking(request)
         name, args = call["name"], call["args"]
-        if not asking or request.tool in (None, ask_user, search_chat):
+        if request.tool in (None, ask_user, search_chat):
             return await handler(request)
         hub = get_hub()
         only_looks, builtin = hub.only_looks(name), hub.is_builtin(request.tool)
+        if not asking:
+            if only_looks:
+                return await handler(request)
+            return ToolMessage(_NO_ONE_TO_ASK, name=name, tool_call_id=call["id"], status="error")
         if builtin and asking.folder:
             # Before it is asked for and checked, so that a yes is for the same file that the tool then gets.
             args = working_folder.full_paths(args, asking.folder)
             request = request.override(tool_call={**call, "args": args})
-        async with asking.permission(name, args, only_looks, builtin) as refusal:
-            if refusal is None:
-                with access.calling(call["id"]):
-                    return await (handler(request) if only_looks or not builtin else self._change(request, handler))
+        try:
+            async with asking.permission(name, args, only_looks, builtin) as refusal:
+                if refusal is None:
+                    with access.calling(call["id"]):
+                        return await (handler(request) if only_looks or not builtin else self._change(request, handler))
+        except NeedsYes as waits:
+            waits.call_id = call["id"]
+            raise
         await adispatch_custom_event("step.declined", {"name": name, "args": args, "output": refusal})
         return ToolMessage(refusal, name=name, tool_call_id=call["id"], status="error")
 

@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from client.agent import get_hub
-from client.asking import ASK_TOOL, Asking, access_details, ask_user
+from client.asking import ASK_TOOL, Asking, NeedsYes, access_details, ask_user
 from client.chat_search import search_chat
 from client.direct_images import ChatContext
 from client.image_input import IMAGE_TOKENS, accepts_images, image_block, most_opened, newest_images
@@ -44,6 +44,7 @@ from utils import chat_store
 
 MAX_STEPS = 60  # A question to the model and running the tools it wants are a step each.
 STOPPED = "*(Response stopped by user)*"
+WAITING = "*Waiting for your yes. That change hasn't been made.*"
 
 Event = Dict[str, Any]
 
@@ -128,6 +129,7 @@ class Run:
         self._resume = resume
         self._asking = asking
         self._outside = outside or []
+        self.waits: Optional[NeedsYes] = None  # The change that ended the answer, to ask the user about.
         self._config: Any = None
         self._steps: Optional[Steps] = None
         self._turn = 0
@@ -161,6 +163,9 @@ class Run:
                     async for event in events:
                         yield event
             state = "done"
+        except NeedsYes as waits:
+            state, self.waits = "failed", waits  # So that it goes on like a failed one.
+            self.answer.text += f"\n\n{WAITING}"
         except Exception as error:
             state = "failed"
             self.answer.text += f"\n\n{explain_error(error)}"
@@ -190,8 +195,11 @@ class Run:
 
     async def _ask(self) -> AsyncIterator[Event]:
         config, hub = self._config, get_hub()
-        system = instructions(config, hub, asks=self._asking is not None, folder=self._asking.opened if self._asking else "")
-        tools = [*hub.tools(), search_chat, *([ask_user] if self._asking else [])]
+        asks = self._asking is not None and self._asking.can_ask_questions
+        system = instructions(
+            config, hub, asks=asks, folder=self._asking.opened if self._asking else "", confirms=self._asking is not None,
+        )
+        tools = [*hub.tools(), search_chat, *([ask_user] if asks else [])]
         pictures = len(newest_images(self._messages))
         if pictures and not accepts_images(config):
             pictures = 0

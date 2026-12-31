@@ -89,7 +89,9 @@ _WHEN_IT_ASKS = {
 }
 
 
-def build_system_prompt(custom_instructions: str = "", capabilities: str = "", asks: bool = False) -> str:
+def build_system_prompt(
+    custom_instructions: str = "", capabilities: str = "", asks: bool = False, confirms: bool = False
+) -> str:
     """
     Constructs the effective system prompt for MediaMCP.
     The core persona, behavioral guidelines, and media rendering format
@@ -98,9 +100,12 @@ def build_system_prompt(custom_instructions: str = "", capabilities: str = "", a
     User-defined custom instructions are appended in a dedicated section.
     """
     prompt = sys.strip()
-    if asks:
+    replaced = {
+        start: new for start, new in _WHEN_IT_ASKS.items() if asks or (confirms and start.startswith("- "))
+    }
+    if replaced:
         prompt = "\n".join(
-            next((new for start, new in _WHEN_IT_ASKS.items() if line.startswith(start)), line)
+            next((new for start, new in replaced.items() if line.startswith(start)), line)
             for line in prompt.split("\n")
         )
     if asks:

@@ -58,6 +58,7 @@ class Memory:
 
     messages: List[Dict[str, Any]]
     note: str = ""  # What comes before them: a summary of the rest, or that it's missing.
+    summed_up: Optional[bool] = None  # Whether that worked, if it was needed just now.
 
 
 def count_tokens(messages, tools=None) -> int:
@@ -152,14 +153,14 @@ async def fit(
         summing_up()
         summary = await _sum_up(summary, older, limit, config)
         chat_store.set_summary(chat_id, summary, older[-1]["id"])
-        return Memory(newest, _summary_note(summary))
+        return Memory(newest, _summary_note(summary), summed_up=True)
     except Exception as error:
         # An answer without the older part is better than none. It's tried again next time.
         print(f"[memory] Couldn't sum up a chat: {error}")
         return Memory(newest, _summary_note(summary) + (
             "[Some earlier messages of this chat didn't fit and aren't shown. "
             "Use search_chat if you need something from them.]\n\n"
-        ))
+        ), summed_up=False)
 
 
 def _after_summary(chat_id: Optional[str], messages: List[dict]) -> Tuple[str, List[dict]]:

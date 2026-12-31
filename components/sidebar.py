@@ -750,7 +750,7 @@ def _render_ai_settings():
         if vision_provider_val == active_provider:
             _vision_url = active_url
         else:
-            _vision_url = _vision_preset.get("base_url", "")
+            _vision_url = config.get_address_for_provider(vision_provider_val) or _vision_preset.get("base_url", "")
 
         _fetched_vision_models: list = []
         _vision_fetch_error = None

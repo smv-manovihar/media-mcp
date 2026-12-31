@@ -19,10 +19,11 @@ from fastmcp.client.transports import (
     StreamableHttpTransport,
 )
 from langchain_core._api import LangChainBetaWarning
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, ToolException
 
 from config.mcp_servers import ServerConfig
 from config.settings import PROJECT_ROOT
+from servers.access import note_for_server
 from servers.host import HostedServer
 from servers.registry import BUILTIN_SERVERS
 
@@ -51,6 +52,23 @@ class ServerStatus:
     tools: List[ToolInfo] = field(default_factory=list)
 
 
+class _BuiltinClient(Client):
+    """Tells our own servers which answer a call is for. Others needn't know."""
+
+    async def call_tool(self, name, arguments=None, **options):
+        return await super().call_tool(name, arguments, meta=note_for_server() or None, **options)
+
+
+class SwitchedOff(ToolException):
+    def __init__(self):
+        super().__init__("This server has been switched off, so its tools can't be used now.")
+
+
+def _told(handle):
+    """The assistant hears that a server was switched off, instead of the answer failing."""
+    return lambda error: str(error) if isinstance(error, SwitchedOff) else handle(error)
+
+
 class _Connection:
     """One server and its client. Everything here runs on the hub's loop."""
 
@@ -60,11 +78,13 @@ class _Connection:
         self._hosted: Optional[HostedServer] = None
         self._transport = None
         self._client: Optional[Client] = None
+        self._closed = False
 
     async def open(self) -> None:
         try:
             self._transport = await self._make_transport()
-            self._client = Client(
+            make_client = _BuiltinClient if self.config.is_builtin else Client
+            self._client = make_client(
                 self._transport,
                 timeout=None if self.config.is_builtin else CALL_TIMEOUT,
                 init_timeout=CONNECT_TIMEOUT,
@@ -80,6 +100,7 @@ class _Connection:
             self.status = ServerStatus(error=self._explain(error))
 
     async def close(self) -> None:
+        self._closed = True
         # Stop the client first, so the hosted server has no open requests left.
         try:
             if self._client is not None:
@@ -121,11 +142,15 @@ class _Connection:
 
     async def _adapt(self, mcp_tool) -> ToolInfo:
         tool = await as_langchain_tool(mcp_tool, self._client)
+        if isinstance(tool.args_schema, dict):
+            # Only says which version of JSON Schema it is. Gemini's adapter warns about it with every request.
+            tool.args_schema = {key: value for key, value in tool.args_schema.items() if key != "$schema"}
         if not self.config.is_builtin:
             # Prefixed so that two servers can offer a tool with the same name.
             name = f"{self.config.id}_{mcp_tool.name}"
             tool.name = re.sub(r"[^a-zA-Z0-9_-]", "_", name)[:64]
-        tool.coroutine = _run_on(asyncio.get_running_loop(), tool.coroutine)
+        tool.coroutine = _run_on(asyncio.get_running_loop(), self._while_open(tool.coroutine))
+        tool.handle_tool_error = _told(tool.handle_tool_error)
         hints = mcp_tool.annotations
         return ToolInfo(
             name=mcp_tool.name,
@@ -133,6 +158,21 @@ class _Connection:
             read_only=bool(hints and hints.read_only_hint),
             tool=tool,
         )
+
+    def _while_open(self, coroutine_function):
+        """An answer keeps its tools until it ends, but a server that was switched off isn't used any more."""
+
+        async def call(**arguments):
+            if self._closed:
+                raise SwitchedOff
+            try:
+                return await coroutine_function(**arguments)
+            except Exception:
+                if self._closed:
+                    raise SwitchedOff from None
+                raise
+
+        return call
 
     @property
     def _log_path(self):
@@ -237,6 +277,32 @@ class McpHub:
             for info in connection.status.tools
             if info.name not in self._disabled_tools.get(server_id, [])
         ]
+
+    def only_looks(self, name: str) -> bool:
+        """Whether the tool that the agent knows by this name says it changes nothing."""
+        return any(
+            info.read_only
+            for connection in list(self._connections.values())
+            for info in connection.status.tools
+            if info.tool.name == name
+        )
+
+    def can_change(self, name: str) -> bool:
+        """Whether there is a tool with this name now that doesn't say it only looks."""
+        there = any(
+            info.tool.name == name
+            for connection in list(self._connections.values())
+            for info in connection.status.tools
+        )
+        return there and not self.only_looks(name)
+
+    def is_builtin(self, tool: BaseTool) -> bool:
+        """Whether this very tool is one of ours, and not one of another server with the same name."""
+        return any(
+            info.tool is tool
+            for connection in list(self._connections.values()) if connection.config.is_builtin
+            for info in connection.status.tools
+        )
 
     def close(self) -> None:
         with self._lock:

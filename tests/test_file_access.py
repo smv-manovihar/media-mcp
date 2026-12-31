@@ -10,7 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from components import file_access
-from config.settings import CONFIG_DIR, PROJECT_ROOT
+from config.settings import CONFIG_DIR, PROJECT_ROOT, Config
 from servers import access, files
 from utils.folder_guard import SettingsError, make_guard
 from utils.mentions import find_paths
@@ -26,9 +26,12 @@ class TemporaryAccessTest(unittest.TestCase):
         self.note = self.base / "private" / "note.txt"
         self.config = self.base / "config.json"
         self.config.write_text(json.dumps({"allowed_paths": [str(self.base / "allowed")]}))
-        patch = mock.patch.object(access, "_in_allowed_folder", make_guard(self.config))
-        patch.start()
-        self.addCleanup(patch.stop)
+        for patch in (
+            mock.patch.object(access, "_in_allowed_folder", make_guard(self.config)),
+            mock.patch.object(access, "load_config", Config),  # Not what the user of this computer allows.
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def read(self, path):
         return str(files.read_file(str(path)))

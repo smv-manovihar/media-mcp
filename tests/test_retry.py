@@ -10,7 +10,7 @@ from streamlit.testing.v1 import AppTest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from components.chat import MAX_STEPS
+from client.runner import MAX_STEPS
 
 QUESTION = {"role": "user", "content": "What is in the slides?"}
 FAILED = {"role": "assistant", "content": "The model is overloaded", "failed": True, "model": "some-model"}

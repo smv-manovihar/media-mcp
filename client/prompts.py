@@ -50,7 +50,10 @@ Decision rules:
 4. **Open vs reveal**: user says "open/play/launch X" → `<open>`.
    User says "where is X / show in folder / containing folder" → `<reveal>`.
    Never emit both for the same path. Omit both unless the user asked to
-   open/locate it or the file is the primary deliverable of this turn.
+   open/locate it.
+   A file that you created, wrote, edited, copied, moved or renamed in this
+   turn needs no tag: the app shows a link to it above your answer already.
+   Just say what you did.
 5. **Always full absolute paths** inside `path="..."`, with forward slashes. Never invent paths —
    only tag paths returned by tools or verified on disk.
 6. **You can `<render>` files the user attached or named too**: their
@@ -63,7 +66,30 @@ Decision rules:
 system_prompt = sys
 
 
-def build_system_prompt(custom_instructions: str = "", capabilities: str = "") -> str:
+# Only for the new page, which is also the one that can ask. It opens exactly these: web/src/components/app/places.tsx.
+PLACES = """## Places in This App
+
+When the user has to change or find something in the app, say what to do there, and link to it in the sentence, like `You can change the theme in [General settings](#general "Open General settings").` The words in brackets are the name of the place, as a part of the sentence. The words in quotes are for a large button below your answer: always "Open" and the name of the place. Always write both. Don't write about the links or buttons (such as "click the link above"), and give only the one or two that are needed. You can't change settings yourself. Only these exist: `#general` (theme, text size), `#library` (your folders, photo search), `#models` (chat and photo model), `#providers` (API keys), `#context-length`, `#instructions`, `#mcp-servers` (your tools), `#add-server`, `#access` (phone, other devices), `#model-menu`, and `#mode-menu` (how freely you change files, and files outside the folders).
+
+Keys: Ctrl+K searches chats, Ctrl+Shift+O starts one, Ctrl+B folds the sidebar, Ctrl+/ goes to the message field (Cmd on a Mac)."""
+
+# In place of the rules above when the app can ask the user, see client/asking.py.
+_WHEN_IT_ASKS = {
+    "6. **Ask only when it matters**": (
+        "6. **Ask only when it matters**: If a request is a little unclear, take the most likely meaning, say so, "
+        "and go on. When the possible meanings lead to very different results, ask with ask_user: it shows the user "
+        "a few answers to click on and gives you their choice, so you can go on right away. For choosing between "
+        "photos, give each option its photo. Don't write such a question as your answer."
+    ),
+    "- **Ask before lasting changes**": (
+        "- **Don't ask before changes to files**: The app shows the user what a tool is about to move, replace or "
+        "delete, and asks for their yes. So use the tool right away, with everything that belongs together in one "
+        "call. If they say no, it isn't done: respect that, and don't try to get there in another way."
+    ),
+}
+
+
+def build_system_prompt(custom_instructions: str = "", capabilities: str = "", asks: bool = False) -> str:
     """
     Constructs the effective system prompt for MediaMCP.
     The core persona, behavioral guidelines, and media rendering format
@@ -72,6 +98,13 @@ def build_system_prompt(custom_instructions: str = "", capabilities: str = "") -
     User-defined custom instructions are appended in a dedicated section.
     """
     prompt = sys.strip()
+    if asks:
+        prompt = "\n".join(
+            next((new for start, new in _WHEN_IT_ASKS.items() if line.startswith(start)), line)
+            for line in prompt.split("\n")
+        )
+    if asks:
+        prompt += f"\n\n---\n\n{PLACES}"
     if capabilities:
         prompt += f"\n\n---\n\n{capabilities}"
     clean_custom = (custom_instructions or "").strip()

@@ -32,6 +32,7 @@ class ChatContext:
     chat_id: str = ""  # Empty when the chat isn't saved.
     limit: int = 0  # How many tokens the model can read at once, if known.
     photos: int = 0  # How many photos inspect_image may show it. None if it can't see.
+    asking: Any = None  # Asks the user, see client/asking.py. None if nobody can answer.
 
     @classmethod
     def create(cls, text: str, images: Iterable[str], **more) -> "ChatContext":

@@ -214,6 +214,19 @@ def _initialize_schema():
         except Exception:
             cur.execute("ALTER TABLE chat_messages ADD COLUMN steps TEXT")
 
+        # --- Migration: allowed (what the user allowed for this chat, as JSON, see client/asking.py) ---
+        try:
+            cur.execute("SELECT allowed FROM chat_sessions LIMIT 1")
+        except sqlite3.OperationalError:
+            cur.execute("ALTER TABLE chat_sessions ADD COLUMN allowed TEXT")
+
+        # --- Migration: timeline and asks (what came when, and what the user was asked, see client/runner.py) ---
+        for col in ("timeline", "asks"):
+            try:
+                cur.execute(f"SELECT {col} FROM chat_messages LIMIT 1")
+            except sqlite3.OperationalError:
+                cur.execute(f"ALTER TABLE chat_messages ADD COLUMN {col} TEXT")
+
         # --- Migration: summary (of the messages up to `summary_until`, see client/memory.py) ---
         try:
             cur.execute("SELECT summary, summary_until FROM chat_sessions LIMIT 1")

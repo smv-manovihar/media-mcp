@@ -14,13 +14,13 @@ between them. MediaMCP adds three optional keys: "enabled",
 "disabled_tools" and "description".
 """
 import json
-import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List
 from urllib.parse import urlsplit
 
+from config import saving
 from config.settings import CONFIG_DIR
 from servers.registry import BUILTIN_SERVERS
 
@@ -165,7 +165,7 @@ def parse_servers_json(text: str) -> List[ServerConfig]:
 def load_servers(path: Path = MCP_CONFIG_PATH) -> List[ServerConfig]:
     """Every server: the built-in ones first, then the ones the user added."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(saving.read(path, "utf-8"))
     except FileNotFoundError:
         data = {}
     except (OSError, ValueError) as error:
@@ -195,14 +195,11 @@ def load_servers(path: Path = MCP_CONFIG_PATH) -> List[ServerConfig]:
 
 
 def save_servers(servers: List[ServerConfig], path: Path = MCP_CONFIG_PATH) -> None:
-    """Write the file in one step, so a crash can't leave it half written."""
     data = {
         "builtin": {s.id: s.to_dict() for s in servers if s.is_builtin},
         "mcpServers": {s.label: s.to_dict() for s in servers if not s.is_builtin},
     }
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    os.replace(temp, path)
+    saving.write(path, json.dumps(data, indent=2), "utf-8")
 
 
 def add_servers(new: List[ServerConfig], path: Path = MCP_CONFIG_PATH, check_only: bool = False) -> None:
@@ -231,6 +228,14 @@ def edit_server(server_id: str, name: str, description: str, path: Path = MCP_CO
             servers[i] = edited
             save_servers(servers, path)
             return
+
+
+def replace_server(server_id: str, new: ServerConfig, path: Path = MCP_CONFIG_PATH) -> None:
+    """Put a changed server in the place of one the user added. Its name, and so its id, may be new."""
+    servers = load_servers(path)
+    if any(s.id == new.id and s.id != server_id for s in servers):
+        raise McpConfigError(f"There is already a server called '{new.label}', or one with almost the same name")
+    save_servers([new if s.id == server_id and not s.is_builtin else s for s in servers], path)
 
 
 def update_server(server_id: str, path: Path = MCP_CONFIG_PATH, **changes) -> None:

@@ -18,6 +18,7 @@ def two_questions(sent):
     from unittest import mock
 
     import streamlit as st
+    from client import request as requests
     from components import chat
     from langchain_core.messages import AIMessageChunk
 
@@ -32,7 +33,7 @@ def two_questions(sent):
     for minute in (15, 47):
         now = datetime.datetime(2026, 12, 30, 12, minute)
         clock = mock.Mock(datetime=mock.Mock(now=lambda: now))
-        with mock.patch.object(chat, "datetime", clock):
+        with mock.patch.object(requests, "datetime", clock):
             st.session_state.messages.append(
                 {"role": "user", "content": "Question", "timestamp": now.strftime("%B %d, %Y %H:%M:%S")}
             )

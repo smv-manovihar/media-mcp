@@ -11,7 +11,8 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from client import image_input
-from components.chat import _format_message_for_agent, _parse_tool_output
+from client.model_output import read_result
+from client.request import format_message
 from config.settings import Config
 
 
@@ -74,7 +75,7 @@ class MessageTest(unittest.TestCase):
         photo, document = self.picture("a.png", "RGBA"), self.base / "b.txt"
         document.write_text("hi")
         message = {"role": "user", "content": "What is this?", "file_path": [photo, str(document)]}
-        text, block = _format_message_for_agent(message, image_input.newest_images([message]))
+        text, block = format_message(message, image_input.newest_images([message]))
         self.assertIn("What is this?", text["text"])
         self.assertIn(Path(photo).as_posix(), text["text"])
         with Image.open(io.BytesIO(base64.b64decode(block["base64"]))) as sent:
@@ -82,7 +83,7 @@ class MessageTest(unittest.TestCase):
 
     def test_paths_use_forward_slashes(self):
         message = {"role": "user", "content": "Hi", "file_path": [r"C:\new\a.txt", r"C:\b c.pdf"]}
-        text = _format_message_for_agent(message)
+        text = format_message(message)
         self.assertIn("- C:/new/a.txt\n  - C:/b c.pdf\n", text)
         self.assertNotIn("\\", text)
 
@@ -90,7 +91,7 @@ class MessageTest(unittest.TestCase):
         broken = self.base / "broken.jpg"
         broken.write_text("not an image")
         message = {"role": "user", "content": "Hi", "file_path": str(broken)}
-        self.assertIsInstance(_format_message_for_agent(message, {str(broken)}), str)
+        self.assertIsInstance(format_message(message, {str(broken)}), str)
 
     def test_only_the_newest_images_are_sent(self):
         photos = [self.picture(f"{i}.jpg", size=(4, 4)) for i in range(7)]
@@ -99,7 +100,7 @@ class MessageTest(unittest.TestCase):
 
     def test_a_failed_tool_call_is_shown_as_an_error(self):
         result = mock.Mock(content=[{"type": "text", "text": "It broke"}], status="error")
-        self.assertEqual(_parse_tool_output(result), ("It broke", True))
+        self.assertEqual(read_result(result), ("It broke", True))
 
 
 if __name__ == "__main__":

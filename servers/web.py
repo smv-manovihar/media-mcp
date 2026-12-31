@@ -13,14 +13,13 @@ from fastmcp import Client
 from urllib.parse import quote, urlparse
 from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated, Any, Dict, List, Literal, Tuple
-from mcp.server import MCPServer
 from pydantic import Field
 
-from servers.access import READ_ONLY
+from servers.access import READ_ONLY, Server
 from utils import web_pages
 
 
-mcp = MCPServer("web", title="Web Search", log_level="WARNING")
+mcp = Server("web", title="Web Search", log_level="WARNING")
 
 
 # --- NLTK Setup ---

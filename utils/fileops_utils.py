@@ -1,7 +1,7 @@
 import os
 from tqdm import tqdm
 from datetime import datetime, timezone
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from pathlib import Path
 
 # Assume these helpers and utils are available from your project
@@ -14,10 +14,29 @@ from config.settings import (
 )
 
 
+def away_check(config) -> Any:
+    """
+    A check for paths that can't be looked at now: on a drive that isn't there, or in a listed folder
+    that is gone. What is known about them is kept, so an unplugged drive isn't scanned from the start again.
+    """
+    listed = [*config.user_allowed_paths, *config.user_media_index_allowed_paths]
+    gone = tuple(os.path.normcase(str(p)).rstrip(os.sep) for p in listed if not os.path.exists(p))
+    drives: Dict[str, bool] = {}
+
+    def away(path: str) -> bool:
+        drive = os.path.splitdrive(path)[0] + os.sep
+        if drive not in drives:
+            drives[drive] = os.path.exists(drive)
+        name = os.path.normcase(path)
+        return not drives[drive] or any(name == root or name.startswith(root + os.sep) for root in gone)
+
+    return away
+
+
 def scan_files(
     scan_paths: List[str],
     verbose: bool = False,
-    prune: bool = False,
+    prune: Optional[bool] = False,
     progress_callback: Any = None,
     cancel_event: Any = None,
 ) -> Dict:
@@ -26,6 +45,7 @@ def scan_files(
 
     - verbose: If True, shows progress bars and prints status messages.
     - prune: If True, performs a global prune of the database, removing records for any file that is deleted or now excluded. Defaults to False.
+      None removes nothing, for the later ones of several scans in a row.
 
     Returns a dictionary of counts for all operations.
     """
@@ -108,21 +128,23 @@ def scan_files(
         # Existence is checked before exclusions so missing files short-circuit
         # to "deleted" without running the (heavier) exclusion matcher.
         to_prune: List[tuple[str, str]] = []  # (path, reason)
+        away = away_check(config)
         if prune:
             # Global prune: check all DB records
             for rec in db_records:
                 p = rec[1]
                 abs_p = os.path.abspath(p)
                 if not os.path.exists(abs_p):
-                    to_prune.append((p, "deleted"))
+                    if not away(abs_p):
+                        to_prune.append((p, "deleted"))
                     continue
                 if _excluded(abs_p):
                     to_prune.append((p, "excluded"))
-        else:
+        elif prune is not None:
             # Global deletions (like original)
             candidates_deleted = db_paths - found_paths_on_disk
             for path in candidates_deleted:
-                if not os.path.exists(path):
+                if not os.path.exists(path) and not away(path):
                     to_prune.append((path, "deleted"))
 
             # Local exclusions: only on paths found in scan (existing and in scan_paths)
@@ -154,6 +176,8 @@ def scan_files(
         iterable = tqdm(allowed_files, desc="Scanning files", disable=not verbose)
         pending_moved: list = []  # (abs_fp, h, size, mtime)
         for idx, fp in enumerate(iterable, 1):
+            # Hashing is slow, and an open change would keep chats from being saved until the scan ends.
+            cur.connection.commit()
             if cancel_event and cancel_event.is_set():
                 if verbose:
                     print("File scan cancelled by user.")

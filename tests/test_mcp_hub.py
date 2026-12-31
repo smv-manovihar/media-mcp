@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from mcp.types import Tool
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from client import mcp_hub
 from client.mcp_hub import McpHub
@@ -48,6 +50,17 @@ class HubTest(unittest.TestCase):
         first = call(self.hub, "demo_process_id")
         self.assertEqual(first.text, call(self.hub, "demo_process_id").text)
         self.assertEqual(call(self.hub, "demo_secret").text, "abc")
+
+    def test_the_schema_version_is_not_passed_on(self):
+        parameters = {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                      "properties": {"query": {"type": "string"}}, "required": ["query"]}
+        tool = Tool(name="find", description="Find it.", input_schema=dict(parameters))
+
+        async def adapt():
+            return await mcp_hub._Connection(demo())._adapt(tool)
+
+        schema = asyncio.run(adapt()).tool.args_schema
+        self.assertEqual(schema, {key: value for key, value in parameters.items() if key != "$schema"})
 
     def test_a_failing_tool_reports_an_error(self):
         self.hub.sync([demo()])
@@ -120,6 +133,7 @@ class HubTest(unittest.TestCase):
 
     def test_single_tools_can_be_switched_off(self):
         self.hub.sync([demo(disabled_tools=["crash"])])
+        self.assertEqual(self.hub.status("demo").error, "")
         self.assertNotIn("demo_crash", self.names())
         self.assertIn("demo_fail", self.names())
         self.hub.sync([demo()])
@@ -154,8 +168,8 @@ class BuiltinHubTest(unittest.TestCase):
             self.assertEqual(self.hub.status(server_id).error, "")
             self.assertTrue(self.hub.status(server_id).url.startswith("http://127.0.0.1:"))
         names = [t.name for t in self.hub.tools()]
-        self.assertEqual(len(names), 21)
-        self.assertEqual(len(set(names)), 21)
+        self.assertEqual(len(names), 22)
+        self.assertEqual(len(set(names)), 22)
 
         self.assertIn("blocked", call(self.hub, "web_fetch", url="http://127.0.0.1/").text)
         blocked = call(self.hub, "list_directory", path=str(Path.home().anchor))

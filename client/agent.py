@@ -1,10 +1,20 @@
-import streamlit as st
+import functools
 import os
+import sys
+import threading
+import time
+from types import ModuleType
+
 from dotenv import load_dotenv
 
 from langchain.agents import create_agent
 from client.mcp_hub import McpHub
 from config.settings import load_config, PROVIDER_DEFAULTS
+
+# Kept apart from this module, like in servers/access.py: when a project file changes,
+# Streamlit loads all of them again, and the servers would be started a second time.
+_shared = sys.modules.setdefault("mediamcp_shared", ModuleType("mediamcp_shared"))
+_hub_lock = vars(_shared).setdefault("hub_lock", threading.Lock())
 
 
 def get_llm_model(config):
@@ -71,9 +81,12 @@ def get_llm_model(config):
 
     if provider == "anthropic":
         from langchain_anthropic import ChatAnthropic
+        # Only another address than the official one, which would win over ANTHROPIC_BASE_URL.
+        own = {"base_url": base_url} if base_url and base_url.rstrip("/") != preset["base_url"] else {}
         return ChatAnthropic(
             model=model_name,
             api_key=api_key,
+            **own,
             **temp_kwargs,
         )
 
@@ -113,7 +126,7 @@ def get_llm_model(config):
 
 
 def config_fingerprint(config) -> tuple:
-    """Hashable fingerprint of the LLM settings — used as Streamlit cache key."""
+    """Hashable fingerprint of the LLM settings — for init_agent, so that a change makes a new one."""
     import hashlib
     provider = (config.llm_provider or "").lower()
     try:
@@ -136,44 +149,65 @@ def config_fingerprint(config) -> tuple:
     )
 
 
-@st.cache_resource(show_spinner=False, on_release=McpHub.close)
 def get_hub() -> McpHub:
-    """The one set of MCP connections, shared by every browser tab."""
-    return McpHub()
+    """The one set of MCP connections, shared by every page and answer."""
+    with _hub_lock:
+        if "hub" not in vars(_shared):
+            _shared.hub = McpHub()
+        return _shared.hub
 
 
-@st.cache_resource(ttl=3600, show_spinner="Getting the assistant ready…")
+def _keep_last(seconds: float):
+    """Keep what a function made for its last argument, for some time. `clear()` forgets it."""
+
+    def decorate(make):
+        lock, kept = threading.Lock(), {}
+
+        @functools.wraps(make)
+        def get(key=None):
+            with lock:  # Two pages that ask at the same time get the same one.
+                if key not in kept or time.monotonic() - kept[key][1] > seconds:
+                    made = make(key)
+                    kept.clear()
+                    kept[key] = made, time.monotonic()
+                return kept[key][0]
+
+        def clear():
+            with lock:  # One that is being made still has the old settings.
+                kept.clear()
+
+        get.clear = clear
+        return get
+
+    return decorate
+
+
+@_keep_last(seconds=3600)
 def init_agent(cache_key=None):
     """
-    Build the agent from the configured model and the connected servers' tools.
-    Returns None, after showing why, when that fails.
-    NOTE: `cache_key` must NOT start with underscore — Streamlit skips hashing
-    underscore-prefixed args, which previously caused stale provider reuse
-    (e.g. stuck on Gemini after switching to Groq). Pass config_fingerprint()
+    Build the agent from the configured model and the connected servers' tools. Raises an
+    error if that fails, which isn't kept. As `cache_key`, pass config_fingerprint()
     together with the hub's version.
     """
     load_dotenv()
-    try:
-        config = load_config()
-        print(f"[init_agent] provider={config.llm_provider} model={config.llm_model}")
-        from client.chat_search import search_chat  # These use this module themselves.
-        from client.direct_images import ChatContext, DirectImages, OpenedPhotos
-        from client.memory import FitToolResults
+    config = load_config()
+    print(f"[init_agent] provider={config.llm_provider} model={config.llm_model}")
+    from client.asking import AskFirst, ask_user  # These use this module themselves.
+    from client.chat_search import search_chat
+    from client.direct_images import ChatContext, DirectImages, OpenedPhotos
+    from client.memory import FitToolResults
 
-        tools = get_hub().tools()
-        if search_chat.name not in [tool.name for tool in tools]:
-            tools = [*tools, search_chat]
-        middleware = [DirectImages(), FitToolResults(), OpenedPhotos()]
-        if (config.llm_provider or "").lower() == "anthropic":
-            # Claude only reuses what it has read before when asked.
-            from langchain_anthropic.middleware import AnthropicPromptCachingMiddleware
-            middleware.append(AnthropicPromptCachingMiddleware())
-        return create_agent(
-            model=get_llm_model(config),
-            tools=tools,
-            middleware=middleware,
-            context_schema=ChatContext,
-        )
-    except Exception as e:
-        st.error(f"Failed to initialize agent: {e}")
-    return None
+    tools = get_hub().tools()
+    taken = {tool.name for tool in tools}
+    tools = [*tools, *(ours for ours in (search_chat, ask_user) if ours.name not in taken)]
+    middleware = [AskFirst(), DirectImages(), FitToolResults(), OpenedPhotos()]
+    if (config.llm_provider or "").lower() == "anthropic":
+        # Claude only reuses what it has read before when asked.
+        from langchain_anthropic.middleware import AnthropicPromptCachingMiddleware
+        middleware.append(AnthropicPromptCachingMiddleware())
+    return create_agent(
+        model=get_llm_model(config),
+        tools=tools,
+        middleware=middleware,
+        context_schema=ChatContext,
+    )

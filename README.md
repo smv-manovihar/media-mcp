@@ -31,7 +31,7 @@ Your library is indexed right on your machine for fast, private search. The LLM 
 
 ### 📂 Natural-Language File Management
   - Browse, search, and get info about files and folders by asking in chat
-  - Create folders, read documents, copy, move, rename, and delete files
+  - Create folders, read documents, change parts of text files, copy, move, rename, and delete files
   - Works only with the folders and files you explicitly allow, for safety
   - Two ways to use a file from anywhere else, both read-only: attach it, which lets the assistant read it in that chat, or write its full path in a message and choose whether to allow it once or for that chat
   - Reads common formats: PDFs, Word, Excel, PowerPoint, CSV, notebooks, archives, and code/text files

@@ -385,7 +385,7 @@ class UniversalParser:
         # Clean text file
         with open(file_path, "r", encoding="utf-8", errors="replace") as f:
             if skip_chars > 0:
-                f.seek(skip_chars)
+                f.read(skip_chars)  # seek() counts bytes, and letters can have more than one.
             text_data = f.read(max_chars)
             is_truncated = f.read(1) != ""
 

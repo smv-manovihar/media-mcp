@@ -2,7 +2,7 @@
 import re
 import threading
 import time
-from typing import Dict, List, Optional, Set
+from typing import Callable, Dict, List, Optional, Set
 
 from client.agent import get_llm_model
 from config.settings import load_config
@@ -27,14 +27,18 @@ _started: Dict[str, float] = {}  # Chat -> when naming it began
 _errors: Dict[str, str] = {}  # Chat -> what to tell the user who asked for a name
 
 
-def name_new_chat(chat_id: str) -> bool:
+# Gets the chat's id when the name has come, or won't come. Runs in the thread that names.
+Done = Optional[Callable[[str], None]]
+
+
+def name_new_chat(chat_id: str, done: Done = None) -> bool:
     """Start naming a chat that only has its first words as a name so far."""
-    return not chat_store.is_named(chat_id) and _start(chat_id, asked=False)
+    return not chat_store.is_named(chat_id) and _start(chat_id, False, done)
 
 
-def suggest_name(chat_id: str) -> bool:
+def suggest_name(chat_id: str, done: Done = None) -> bool:
     """Start replacing a chat's name because the user asked for it."""
-    return _start(chat_id, asked=True)
+    return _start(chat_id, True, done)
 
 
 def being_named() -> Set[str]:
@@ -49,20 +53,20 @@ def take_error(chat_id: Optional[str]) -> Optional[str]:
         return _errors.pop(chat_id, None)
 
 
-def _start(chat_id: str, asked: bool) -> bool:
+def _start(chat_id: str, asked: bool, done: Done) -> bool:
     with _lock:
         if time.monotonic() - _started.get(chat_id, float("-inf")) < _GIVE_UP:
             return False
         _started[chat_id] = time.monotonic()
         _errors.pop(chat_id, None)
-    threading.Thread(target=_name, args=(chat_id, asked), daemon=True).start()
+    threading.Thread(target=_name, args=(chat_id, asked, done), daemon=True).start()
     return True
 
 
-def _name(chat_id: str, asked: bool) -> None:
-    before = chat_store.get_session(chat_id)
+def _name(chat_id: str, asked: bool, done: Done) -> None:
     error = None
     try:
+        before = chat_store.get_session(chat_id)
         conversation = _conversation(chat_store.get_session_messages(chat_id))
         if before and conversation:
             reply = get_llm_model(load_config()).invoke(_PROMPT.format(conversation=conversation))
@@ -79,7 +83,13 @@ def _name(chat_id: str, asked: bool) -> None:
             _started.pop(chat_id, None)
             if error and asked:
                 _errors[chat_id] = error
-        database.db.close_thread_conn()
+        try:
+            if done:
+                done(chat_id)  # After the lines above, so that the chat isn't "being named" any more.
+        except Exception as problem:
+            print(f"[names] Couldn't tell that a chat was named: {problem}")
+        finally:
+            database.db.close_thread_conn()
 
 
 def _conversation(messages: List[dict]) -> str:

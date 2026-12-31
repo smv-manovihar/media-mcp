@@ -42,6 +42,7 @@ def ask_about_photos(fixed):
     from unittest import mock
 
     import streamlit as st
+    from client import runner
     from client.memory import Memory
     from components import chat
     from langchain_core.messages import AIMessageChunk
@@ -60,10 +61,10 @@ def ask_about_photos(fixed):
         st.session_state.active_session_id = None
         st.session_state.messages = [question]
         with (
-            mock.patch.object(chat, "fit", fit),
-            mock.patch.object(chat, "accepts_images", return_value=sees),
-            mock.patch.object(chat, "newest_images", return_value={"a.png", "b.png"}),
-            mock.patch.object(chat, "can_read", return_value=False),
+            mock.patch.object(runner, "fit", fit),
+            mock.patch.object(runner, "accepts_images", return_value=sees),
+            mock.patch.object(runner, "newest_images", return_value={"a.png", "b.png"}),
+            mock.patch.object(runner, "can_read", return_value=False),
         ):
             chat._process_agent_response(Agent())
 

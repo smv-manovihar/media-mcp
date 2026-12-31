@@ -1,6 +1,7 @@
 """Turn what the user pastes for a new MCP server into its settings."""
 import re
 import shlex
+from pathlib import Path
 from typing import Dict, List
 from urllib.parse import urlsplit
 
@@ -54,6 +55,46 @@ def read_server_input(text: str, name: str = "", description: str = "", secrets:
     command, *arguments = _split(text)
     data.update(command=command, args=arguments, env=_pairs(secrets, "=", "variable", "API_KEY=…"))
     return [parse_server(name.strip() or _name_from_command(command, arguments), data)]
+
+
+def read_server_fields(name: str, description: str, entry: dict) -> List[ServerConfig]:
+    """
+    The same for a form that has a field for everything: a url with "type" and "headers", or a command with
+    "args" (one line, or already a list), "env" and "cwd", or only "json".
+    """
+    name = name.strip()
+    if "json" in entry:
+        text = str(entry["json"]).strip()
+        if not text:
+            raise McpConfigError("Paste the JSON first.")
+        servers = parse_servers_json(text if text[0] == "{" else "{" + text.rstrip(",") + "}")
+        if len(servers) == 1 and description.strip():
+            only = servers[0]
+            servers = [parse_server(only.name, {**only.to_dict(), "description": description})]
+        return servers
+
+    data: dict = {"description": description}
+    if "url" in entry:
+        url = str(entry["url"]).strip()
+        if not url:
+            raise McpConfigError("Fill in the web address.")
+        if _ADDRESS.fullmatch(url):
+            local = re.match(r"localhost|127\.", url, re.IGNORECASE)
+            url = f"{'http' if local else 'https'}://{url}"
+        data.update(url=url, type=entry.get("type"), headers=entry.get("headers") or {})
+        return [parse_server(name or _name_from_address(url), data)]
+
+    command = str(entry.get("command") or "").strip().strip('"')
+    if not command:
+        raise McpConfigError("Fill in the program to run.")
+    arguments = entry.get("args") or []
+    if isinstance(arguments, str):
+        arguments = _split(arguments)
+    # The whole line typed into the first field. A program's own path can have spaces too.
+    if not arguments and " " in command and not Path(command).is_file():
+        command, *arguments = _split(command)
+    data.update(command=command, args=arguments, env=entry.get("env") or {}, cwd=str(entry.get("cwd") or "").strip())
+    return [parse_server(name or _name_from_command(command, arguments), data)]
 
 
 def _split(text: str) -> List[str]:

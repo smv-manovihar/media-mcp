@@ -54,6 +54,25 @@ _SELECT_COLS = (
 _DEFAULT_CHUNK_SIZE = 2000
 
 
+def _safe_cell(value: Any) -> Any:
+    """
+    A spreadsheet runs text that starts like a formula, and a file name or a camera can say anything.
+    A quote in front shows it as text. Numbers, such as southern latitudes, stay as they are.
+    """
+    if not isinstance(value, str) or not value.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return value
+    try:
+        float(value)
+        return value
+    except ValueError:
+        return "'" + value
+
+
+def csv_row(row: Dict) -> Dict:
+    """The row as it is written into a CSV file."""
+    return {column: _safe_cell(row.get(column)) for column in EXPORT_COLUMNS}
+
+
 def _normalize_limit(limit: Optional[int]) -> Optional[int]:
     """None/blank means no limit; otherwise require a positive int."""
     if limit is None:
@@ -111,7 +130,7 @@ def _metadata_where_clause(
         conditions.append(
             "i.latitude IS NOT NULL AND i.longitude IS NOT NULL"
             if has_gps
-            else "i.latitude IS NULL OR i.longitude IS NULL"
+            else "(i.latitude IS NULL OR i.longitude IS NULL)"
         )
     return (" AND ".join(conditions) if conditions else "1=1"), params
 
@@ -220,7 +239,7 @@ def images_metadata_to_csv(rows: List[Dict]) -> str:
     writer = csv.DictWriter(buf, fieldnames=EXPORT_COLUMNS, extrasaction="ignore")
     writer.writeheader()
     for row in rows:
-        writer.writerow({k: row.get(k) for k in EXPORT_COLUMNS})
+        writer.writerow(csv_row(row))
     return buf.getvalue()
 
 
@@ -258,7 +277,7 @@ def write_images_metadata_csv(
         min_width=min_width, min_height=min_height, has_gps=has_gps,
         limit=limit, chunk_size=chunk_size,
     ):
-        writer.writerow({k: row.get(k) for k in EXPORT_COLUMNS})
+        writer.writerow(csv_row(row))
         count += 1
         if progress_callback is not None and count % chunk_size == 0:
             try:

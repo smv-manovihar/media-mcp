@@ -1,12 +1,12 @@
 """Images server: search the indexed photo library and look into single photos and videos."""
 from typing import Annotated, Any, Dict, Optional
 
-from mcp.server import MCPServer
 from PIL import Image
 from pydantic import Field
 
 from config.settings import load_config
-from servers.access import DESTRUCTIVE, READ_ONLY, safe_path, shown
+from servers import changes
+from servers.access import DESTRUCTIVE, READ_ONLY, Server, safe_path, shown
 from servers.inputs import (
     CameraMake,
     CameraModel,
@@ -23,7 +23,14 @@ from utils.media_info import get_media_details, photo_metadata
 from utils.metadata_export import export_images_metadata_to_path
 from utils.vision import describe_image
 
-mcp = MCPServer("images", title="Images", log_level="WARNING")
+mcp = Server("images", title="Images", log_level="WARNING")
+
+
+InFolder = Annotated[Optional[str], Field(description="Only photos in this folder")]
+
+
+def _folder(path: Optional[str]) -> Optional[str]:
+    return str(safe_path(path, reading=True)) if path else None
 
 
 def _image_utils():
@@ -40,6 +47,7 @@ def search_images_by_description(
     page: Page = 1,
     page_size: Annotated[int, Field(description="Results per page, 1-20")] = 10,
     min_score: MinScore = None,
+    folder: InFolder = None,
 ):
     """Find indexed photos by what they show, best match first."""
     try:
@@ -47,7 +55,7 @@ def search_images_by_description(
         page = max(1, int(page))
         page_size = max(1, min(int(page_size), 20))
 
-        res = _image_utils().search_by_text(query, top_k=top_k, min_score=min_score)
+        res = _image_utils().search_by_text(query, top_k=top_k, min_score=min_score, folder=_folder(folder))
         total_found = len(res)
         total_pages = max(1, (total_found + page_size - 1) // page_size)
         start_idx = (page - 1) * page_size
@@ -82,6 +90,7 @@ def search_images_by_image(
     page: Page = 1,
     page_size: Annotated[int, Field(description="Results per page, 1-20")] = 10,
     min_score: MinScore = None,
+    folder: InFolder = None,
 ):
     """Find indexed photos that look like a given one, best match first."""
     try:
@@ -89,7 +98,7 @@ def search_images_by_image(
         page = max(1, int(page))
         page_size = max(1, min(int(page_size), 20))
 
-        res = _image_utils().search_by_image(str(safe_path(path, reading=True)), top_k=top_k, min_score=min_score)
+        res = _image_utils().search_by_image(str(safe_path(path, reading=True)), top_k=top_k, min_score=min_score, folder=_folder(folder))
         total_found = len(res)
         total_pages = max(1, (total_found + page_size - 1) // page_size)
         start_idx = (page - 1) * page_size
@@ -128,6 +137,7 @@ def search_images_by_metadata(
     has_gps: HasGps = None,
     page: Page = 1,
     page_size: Annotated[int, Field(description="Results per page, 1-50")] = 10,
+    folder: InFolder = None,
 ):
     """Find indexed photos by camera, place or size. Photos must match everything you set."""
     try:
@@ -141,6 +151,7 @@ def search_images_by_metadata(
             min_width=min_width,
             min_height=min_height,
             has_gps=has_gps,
+            folder=_folder(folder),
             page=page,
             page_size=page_size,
         )
@@ -176,6 +187,7 @@ def export_images_metadata_csv(
             limit = int(limit)
             if limit <= 0:
                 return {"error": "limit must be a positive integer or omitted"}
+        existed = dest.exists()
         result = export_images_metadata_to_path(
             str(dest),
             make=make,
@@ -187,6 +199,8 @@ def export_images_metadata_csv(
             has_gps=has_gps,
             limit=limit,
         )
+        if result.get("success"):
+            changes.note("write" if existed else "create", dest)
         return {**result, "path": shown(dest)} if result.get("success") else result
     except Exception as e:
         return {"error": str(e)}

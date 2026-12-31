@@ -346,7 +346,13 @@ if _servers_changed and st.session_state.sidebar_view == "mcp_settings":
     st.rerun()  # The page was drawn before the servers changed.
 
 _missing = missing_setup(_cfg_snapshot)
-agent = None if _missing else init_agent(cache_key=(_fingerprint, hub.version))
+agent = None
+if not _missing:
+    try:
+        with st.spinner("Getting the assistant ready…"):
+            agent = init_agent((_fingerprint, hub.version))
+    except Exception as e:
+        st.error(f"Failed to initialize agent: {e}")
 if not _missing:
     follow_chat(st.session_state.active_session_id if st.session_state.messages else None)
 curtain = st.empty()

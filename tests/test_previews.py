@@ -11,9 +11,14 @@ from unittest import mock
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from components.chat import PREVIEW_SIDE, _image_preview, _linkify_content, _without_repeats
+from client.segments import with_links, without_repeats
+from components.chat import PREVIEW_SIDE, _file_link, _image_preview
 from config import settings
 from utils import file_link_server
+
+
+def linkify(content):
+    return with_links(content, _file_link)
 
 
 class VideoStreamTest(unittest.TestCase):
@@ -57,34 +62,34 @@ class VideoStreamTest(unittest.TestCase):
 
     def test_links_in_answers(self):
         good = f'<open path="{self.video.as_posix()}">'
-        link = _linkify_content(good)
+        link = linkify(good)
         self.assertRegex(link, '^<a target="_self".*/open[?]action=open.*</a>$')
         # Models sometimes put the tag in backticks, which showed the link as code.
-        self.assertEqual(_linkify_content(f"See `{good}`."), f"See {link}.")
-        self.assertEqual(_linkify_content(f"```\n{good}\n```"), link)
-        self.assertEqual(_linkify_content(f"Write `use {good} here`"), f"Write `use {good} here`")
-        self.assertEqual(_linkify_content('`<render path="D:/a.jpg">`'), '<render path="D:/a.jpg">')
+        self.assertEqual(linkify(f"See `{good}`."), f"See {link}.")
+        self.assertEqual(linkify(f"```\n{good}\n```"), link)
+        self.assertEqual(linkify(f"Write `use {good} here`"), f"Write `use {good} here`")
+        self.assertEqual(linkify('`<render path="D:/a.jpg">`'), '<render path="D:/a.jpg">')
 
         outside = self.base / "report.pptx"
         outside.write_text("x")
         tag = f'<reveal path="{outside.as_posix()}">'
-        self.assertEqual(_linkify_content(tag), "**report.pptx**")
+        self.assertEqual(linkify(tag), "**report.pptx**")
         self.addCleanup(file_link_server._attached.clear)
         file_link_server.allow_attached([str(outside)])
-        self.assertIn("action=reveal", _linkify_content(tag))
+        self.assertIn("action=reveal", linkify(tag))
         # What each link does is in its text, not only in the address.
-        self.assertIn(">📂 Show report.pptx in folder</a>", _linkify_content(tag))
-        self.assertIn(">📄 Open report.pptx</a>", _linkify_content(tag.replace("reveal", "open")))
+        self.assertIn(">📂 Show report.pptx in folder</a>", linkify(tag))
+        self.assertIn(">📄 Open report.pptx</a>", linkify(tag.replace("reveal", "open")))
         folder = f'<reveal path="{self.base.as_posix()}/ok">'
-        self.assertIn(">📂 Open folder ok</a>", _linkify_content(folder))
+        self.assertIn(">📂 Open folder ok</a>", linkify(folder))
 
     def test_an_answer_shows_the_same_file_only_once(self):
         for tag in ('<render path="D:/a/Sea.jpg">', '<img src="D:/a/Sea.jpg"/>', "<render>D:/a/Sea.jpg</render>",
                     '<video path="D:/a/Sea.jpg"></video>'):
-            self.assertEqual(_without_repeats(f"It is {tag}."), f"It is {tag}.")
-            self.assertEqual(_without_repeats(f"{tag} and {tag}"), f'{tag} and <open path="D:/a/Sea.jpg">')
+            self.assertEqual(without_repeats(f"It is {tag}."), f"It is {tag}.")
+            self.assertEqual(without_repeats(f"{tag} and {tag}"), f'{tag} and <open path="D:/a/Sea.jpg">')
         two = '<render path="D:/a.jpg"> and <render path="D:/b.jpg">'
-        self.assertEqual(_without_repeats(two), two)
+        self.assertEqual(without_repeats(two), two)
 
     def test_other_files_are_not_served(self):
         outside, document = self.base / "outside.mp4", self.base / "ok" / "notes.txt"

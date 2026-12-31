@@ -148,15 +148,14 @@ def connect(provider: str, key: str = "") -> str:
     """
     config = load_config()
     preset = PROVIDER_DEFAULTS[provider]
-    same = provider == config.llm_provider
-    url = (config.llm_base_url if same else "") or preset["base_url"]
+    url = config.get_address_for_provider(provider) or preset["base_url"]
     # A key from an environment variable is used too, but not written to the settings.
     to_save = key.strip() or config.get_api_key_for_provider(provider)
     key = key.strip() or resolve_api_key(config, provider)
     if preset["requires_api_key"] and not key:
         raise SetupError("Paste your key first.")
 
-    models = _ollama_models(url) if provider == "ollama" else _models(provider, key, url)
+    models = check(provider, key, url)
     model = config.get_model_for_provider(provider)
     if model not in models:
         model = suggest_model(provider, models)
@@ -165,16 +164,24 @@ def connect(provider: str, key: str = "") -> str:
     old = config.llm_provider
     config.set_api_key_for_provider(old, config.get_api_key_for_provider(old))
     config.set_model_for_provider(old, config.get_model_for_provider(old))
-    config.llm_provider = provider
-    config.llm_base_url = url
+    config.switch_provider(provider)
     config.set_api_key_for_provider(provider, to_save)
     config.set_model_for_provider(provider, model)
     save_config(config)
     return model
 
 
-def _models(provider: str, key: str, url: str) -> List[str]:
-    name = PROVIDER_DEFAULTS[provider]["name"]
+def check(provider: str, key: str, url: str, name: str = "") -> List[str]:
+    """
+    The models that `key` gets at `url`, or a SetupError that says what to do. Nothing is saved.
+    The provider's own words are never passed on: they can hold the key.
+    """
+    if provider == "ollama":
+        return _ollama_models(url)
+    return _models(provider, key, url, name or PROVIDER_DEFAULTS[provider]["name"])
+
+
+def _models(provider: str, key: str, url: str, name: str) -> List[str]:
     refused = SetupError(f"{name} didn't accept this key. Copy the whole key again, or create a new one.")
     if provider == "openrouter":  # Its list of models is public, so that says nothing about the key.
         try:
@@ -185,9 +192,17 @@ def _models(provider: str, key: str, url: str) -> List[str]:
             raise refused
     models, error = fetch_provider_models(provider, key, url)
     if error:
-        if re.match(r"HTTP 40[013]\b", error):
+        status = re.match(r"HTTP (\d+)", error)
+        if status and status[1] in ("400", "401", "403"):
             raise refused
-        raise SetupError(f"Couldn't connect to {name}. {error.replace(key, '…')}")
+        if status and status[1] == "429":
+            raise SetupError(f"{name} is too busy to answer. Try again in a minute.")
+        if status:
+            raise SetupError(f"Couldn't connect to {name} (HTTP {status[1]}). Check its address, or try again later.")
+        if error.startswith(("Connection error", "Could not connect", "Timeout")):
+            raise SetupError(f"Couldn't reach {name}. Check that it is running and that you are online.")
+        if not error.startswith("No models found"):
+            raise SetupError(f"{name} sent something that isn't a list of models. Check its address.")
     if not models:
         raise SetupError(f"{name} has no chat models for this key.")
     return models

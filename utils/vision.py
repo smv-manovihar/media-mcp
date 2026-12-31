@@ -67,10 +67,9 @@ def describe_image(file_path: Path, cfg, question: str = "") -> Tuple[str, str]:
             f"Add it under Provider & Credentials, or pick a different vision provider."
         )
 
-    if provider == main_provider:
-        base_url = (getattr(cfg, "llm_base_url", "") or preset.get("base_url", "") or "").strip()
-    else:
-        base_url = (preset.get("base_url", "") or "").strip()
+    # The provider's own address: its key was entered for that one.
+    own = cfg.get_address_for_provider(provider) if hasattr(cfg, "get_address_for_provider") else ""
+    base_url = (own or preset.get("base_url", "") or "").strip()
 
     # Read and base64-encode the image
     try:
@@ -133,6 +132,7 @@ def describe_image(file_path: Path, cfg, question: str = "") -> Tuple[str, str]:
                 model=model,
                 api_key=api_key,
                 temperature=0.1,
+                **({"base_url": own} if own and own != preset["base_url"] else {}),
             )
             resp = llm.invoke([msg])
             text = _extract_llm_text(resp)

@@ -48,7 +48,7 @@ def list_sessions(include_empty: bool = False, active_session_id: Optional[str] 
             cur.execute(
                 """
                 SELECT s.id, s.title, s.created_at, s.updated_at, s.is_pinned,
-                       COUNT(m.id) as msg_count
+                       COUNT(m.id) as msg_count, json_extract(s.allowed, '$.mode'), json_extract(s.allowed, '$.outside'), json_extract(s.allowed, '$.folder')
                 FROM chat_sessions s
                 LEFT JOIN chat_messages m ON s.id = m.session_id
                 GROUP BY s.id
@@ -59,7 +59,7 @@ def list_sessions(include_empty: bool = False, active_session_id: Optional[str] 
             cur.execute(
                 """
                 SELECT s.id, s.title, s.created_at, s.updated_at, s.is_pinned,
-                       COUNT(m.id) as msg_count
+                       COUNT(m.id) as msg_count, json_extract(s.allowed, '$.mode'), json_extract(s.allowed, '$.outside'), json_extract(s.allowed, '$.folder')
                 FROM chat_sessions s
                 LEFT JOIN chat_messages m ON s.id = m.session_id
                 GROUP BY s.id
@@ -72,7 +72,7 @@ def list_sessions(include_empty: bool = False, active_session_id: Optional[str] 
             cur.execute(
                 """
                 SELECT s.id, s.title, s.created_at, s.updated_at, s.is_pinned,
-                       COUNT(m.id) as msg_count
+                       COUNT(m.id) as msg_count, json_extract(s.allowed, '$.mode'), json_extract(s.allowed, '$.outside'), json_extract(s.allowed, '$.folder')
                 FROM chat_sessions s
                 JOIN chat_messages m ON s.id = m.session_id
                 GROUP BY s.id
@@ -90,6 +90,9 @@ def list_sessions(include_empty: bool = False, active_session_id: Optional[str] 
             "updated_at": r[3],
             "is_pinned": bool(r[4]),
             "msg_count": r[5],
+            "mode": r[6] or None,
+            "outside": None if r[7] is None else bool(r[7]),
+            "folder": r[8] or "",
         }
         for r in rows
     ]
@@ -130,7 +133,7 @@ def get_session(session_id: str) -> Optional[Dict[str, Any]]:
     """Get metadata for a single session."""
     with database.db.cursor() as cur:
         cur.execute(
-            "SELECT id, title, created_at, updated_at, is_pinned FROM chat_sessions WHERE id = ?",
+            "SELECT id, title, created_at, updated_at, is_pinned, json_extract(allowed, '$.mode'), json_extract(allowed, '$.outside'), json_extract(allowed, '$.folder') FROM chat_sessions WHERE id = ?",
             (session_id,),
         )
         row = cur.fetchone()
@@ -144,6 +147,9 @@ def get_session(session_id: str) -> Optional[Dict[str, Any]]:
         "created_at": row[2],
         "updated_at": row[3],
         "is_pinned": bool(row[4]),
+        "mode": row[5] or None,  # One of client.asking.MODES. Without one, the setting for all chats counts.
+        "outside": None if row[6] is None else bool(row[6]),  # See client.asking.asks_to_read.
+        "folder": row[7] or "",  # See client/working_folder.py.
     }
 
 
@@ -190,6 +196,8 @@ def get_session_messages(session_id: str) -> List[Dict[str, Any]]:
 
         cur.execute("SELECT id, steps FROM chat_messages WHERE session_id = ? AND failed = '1'", (session_id,))
         failed = dict(cur.fetchall())
+        cur.execute("SELECT id, timeline, asks FROM chat_messages WHERE session_id = ?", (session_id,))
+        order = {row[0]: [json.loads(value) if value else None for value in row[1:]] for row in cur.fetchall()}
 
     messages = []
     for r in rows:
@@ -242,6 +250,8 @@ def get_session_messages(session_id: str) -> List[Dict[str, Any]]:
             "timestamp": timestamp,
             "failed": msg_id in failed,
             "steps": failed.get(msg_id),
+            "timeline": order[msg_id][0],
+            "asks": order[msg_id][1],
         }
         messages.append(msg_dict)
 
@@ -260,6 +270,8 @@ def add_message(
     provider: str = "",
     model: str = "",
     token_usage: Optional[Dict[str, Any]] = None,
+    timeline: Optional[List[Dict[str, Any]]] = None,
+    asks: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """Save a user or assistant message into SQLite and update session metadata."""
     msg_id = str(uuid.uuid4())
@@ -358,6 +370,12 @@ def add_message(
                     ),
                 )
 
+        if timeline or asks:
+            cur.execute(
+                "UPDATE chat_messages SET timeline = ?, asks = ? WHERE id = ?",
+                (json.dumps(timeline or []), json.dumps(asks or []), msg_id),
+            )
+
         # Update session updated_at
         cur.execute(
             "UPDATE chat_sessions SET updated_at = ? WHERE id = ?",
@@ -390,6 +408,12 @@ def mark_failed(message_id: str, steps: Optional[str] = None) -> None:
         cur.execute("UPDATE chat_messages SET failed = '1', steps = ? WHERE id = ?", (steps, message_id))
 
 
+def set_files(message_id: str, paths: List[str]) -> None:
+    """Replace the files that belong to a message."""
+    with database.db.cursor() as cur:
+        cur.execute("UPDATE chat_messages SET file_path = ? WHERE id = ?", (json.dumps(paths), message_id))
+
+
 def delete_message(message_id: str) -> None:
     with database.db.cursor() as cur:
         cur.execute("DELETE FROM chat_messages WHERE id = ?", (message_id,))
@@ -408,6 +432,35 @@ def set_summary(session_id: str, summary: str, until: str) -> None:
         cur.execute(
             "UPDATE chat_sessions SET summary = ?, summary_until = ? WHERE id = ?", (summary, until, session_id)
         )
+
+
+def get_allowed(session_id: str) -> Dict[str, List[str]]:
+    """What the user allowed for this chat: kinds of changes, and paths to read."""
+    with database.db.cursor() as cur:
+        cur.execute("SELECT allowed FROM chat_sessions WHERE id = ?", (session_id,))
+        saved = (cur.fetchone() or (None,))[0]
+    return json.loads(saved) if saved else {"kinds": [], "paths": []}
+
+
+def opened_folders() -> List[str]:
+    """The folders that chats start in, the last used first."""
+    with database.db.cursor() as cur:
+        rows = cur.execute(
+            "SELECT json_extract(allowed, '$.folder') AS folder FROM chat_sessions "
+            "WHERE folder IS NOT NULL AND folder != '' ORDER BY updated_at DESC LIMIT 200"
+        ).fetchall()
+    return list(dict.fromkeys(row[0] for row in rows))
+
+
+def with_allowed() -> List[str]:
+    """The chats in which something was allowed."""
+    with database.db.cursor() as cur:
+        return [row[0] for row in cur.execute("SELECT id FROM chat_sessions WHERE allowed IS NOT NULL").fetchall()]
+
+
+def set_allowed(session_id: str, allowed: Dict[str, List[str]]) -> None:
+    with database.db.cursor() as cur:
+        cur.execute("UPDATE chat_sessions SET allowed = ? WHERE id = ?", (json.dumps(allowed), session_id))
 
 
 def attached_paths() -> List[str]:
@@ -432,6 +485,12 @@ def rename_session(session_id: str, name: str) -> None:
             "UPDATE chat_sessions SET title = ?, named_by = 'user' WHERE id = ?",
             (name, session_id),
         )
+
+
+def set_pinned(session_id: str, pinned: bool) -> None:
+    """Keep a chat at the top of the list, or not. It doesn't count as using the chat."""
+    with database.db.cursor() as cur:
+        cur.execute("UPDATE chat_sessions SET is_pinned = ? WHERE id = ?", (int(pinned), session_id))
 
 
 def set_ai_name(session_id: str, name: str, instead_of: Optional[str] = None) -> None:

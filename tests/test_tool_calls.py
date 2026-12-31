@@ -5,8 +5,10 @@ from pathlib import Path
 from streamlit.testing.v1 import AppTest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from client.asking import ask_user
 from client.chat_search import search_chat
-from components.tool_calls import _TOOLS, _heading, finished_state
+from client.tool_names import TITLES, finished_state
+from components.tool_calls import _ICONS, _heading
 from servers.registry import BUILTIN_SERVERS
 from streamlit.material_icon_names import ALL_MATERIAL_ICONS
 
@@ -27,8 +29,9 @@ CALLS = [
 class ToolCallTest(unittest.TestCase):
     def test_every_built_in_tool_has_a_name_and_a_real_icon(self):
         names = {t.name for s in BUILTIN_SERVERS.values() for t in s.load()._tool_manager.list_tools()}
-        self.assertEqual(names | {search_chat.name}, set(_TOOLS))
-        self.assertLessEqual({icon for _, icon in _TOOLS.values()}, set(ALL_MATERIAL_ICONS))
+        self.assertEqual(names | {search_chat.name, ask_user.name}, set(TITLES))
+        self.assertEqual(set(TITLES), set(_ICONS))
+        self.assertLessEqual(set(_ICONS.values()), set(ALL_MATERIAL_ICONS))
 
     def test_errors_among_the_results(self):
         bad, good = {"error": "a.txt is not a valid file"}, {"path": "b.txt"}

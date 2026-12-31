@@ -6,17 +6,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from mcp.server import MCPServer
 from pydantic import Field
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
 
 import utils.fileops_utils as file_utils
 from config.settings import load_config
 from helpers import helpers
-from servers.access import ADDITIVE, DESTRUCTIVE, READ_ONLY, safe_path, safe_paths, shown
+from servers import changes
+from servers.access import ADDITIVE, DESTRUCTIVE, READ_ONLY, Server, opened_folder, safe_path, safe_paths, shown, stop_if_asked, until_stopped
 from servers.inputs import Extension, FullPath, Page, PathOrPaths
 from utils import database, file_index
 from utils.deduplication import clean_duplicate_uploads
+from utils.text_edit import edit
 from utils.universal_parser import UniversalParser
 
 
@@ -25,7 +26,13 @@ class Move(TypedDict):
     dest: str
 
 
-mcp = MCPServer("files", title="Files", log_level="WARNING")
+class Edit(TypedDict):
+    old: str
+    new: str
+    all: NotRequired[bool]
+
+
+mcp = Server("files", title="Files", log_level="WARNING")
 
 
 # So that a long list of allowed paths doesn't fill up the model's context.
@@ -42,6 +49,21 @@ def _reindex(path: Path) -> None:
         image_search_utils.scan_images([str(path)])
     else:
         file_utils.scan_files([str(path)])
+
+
+def _not_into_itself(src: Path, dest: Path) -> None:
+    """
+    shutil notices this only if both paths have the same capitals. If not, Windows would copy the
+    folder into itself, and then all of it would be deleted.
+    """
+    if os.path.normcase(dest).startswith(os.path.normcase(src).rstrip(os.sep) + os.sep):
+        raise ValueError("A folder can't be moved into itself.")
+
+
+def _note_move(src: Path, moved_to, known: Optional[str], folder: bool) -> None:
+    # Moving something to where it already is "works" too, but changes nothing.
+    if moved_to and str(moved_to) != str(src):
+        changes.note("move", moved_to, was=src, hash=known, folder=folder)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -94,12 +116,11 @@ def allowed_paths(
 
 @mcp.tool(annotations=READ_ONLY)
 def current_directory():
-    """Get the folder the app runs in, if you may work there."""
-    try:
-        cwd = safe_path(str(Path.cwd()))
-        return {"path": shown(cwd)}
-    except Exception:
-        return {"error": "Current directory is not within the allowed paths."}
+    """Get the folder that the user opened for this chat, if any."""
+    folder = opened_folder()
+    if folder:
+        return {"path": shown(folder)}
+    return {"path": None, "note": "The user hasn't opened a folder for this chat. See allowed_paths for those you can use."}
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -165,7 +186,10 @@ def create_directory(path: PathOrPaths, full_path: FullPath = False):
         failed = []
         for dir_path in dir_paths:
             try:
+                existed = dir_path.exists()
                 dir_path.mkdir(parents=True, exist_ok=True)
+                if not existed:
+                    changes.note("create", dir_path, folder=True)
             except Exception as e:
                 failed.append(
                     {
@@ -241,9 +265,10 @@ def write_file(
 
         file_path.parent.mkdir(parents=True, exist_ok=True)
         mode = "a" if append else "w"
+        existed = file_path.exists()
 
         # --- DB UPDATE: Delete old record before writing new content ---
-        if file_path.exists():
+        if existed:
             with database.db.cursor() as cur:
                 cur.execute("DELETE FROM files WHERE path=?", (str(file_path),))
 
@@ -251,8 +276,37 @@ def write_file(
             f.write(content)
 
         # --- DB UPDATE: Re-scan the single file to add it back with the new hash ---
-        _reindex(file_path)
+        try:
+            _reindex(file_path)
+        finally:  # The file is written, also if indexing it fails.
+            changes.note("write" if existed else "create", file_path, hash=changes.known_hash(file_path))
         return {"success": True}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def edit_file(
+    path: str,
+    edits: Annotated[List[Edit], Field(description="Done in order. 'all' changes every place where 'old' is")],
+    full_path: FullPath = False,
+):
+    """
+    Change passages of a text file and leave the rest as it is. Prefer this over write_file for existing
+    files. 'old' must be the exact text and be there once, so read the file first.
+    """
+    try:
+        file_path = safe_path(path)
+        changed = edit(file_path, edits)
+        # In place, so that the file stays the same one, with its permissions and creation date.
+        with file_path.open("r+b") as f:
+            f.write(changed.content)
+            f.truncate()
+        try:
+            _reindex(file_path)
+        finally:  # The file is written, also if indexing it fails.
+            changes.note("write", file_path, hash=changes.known_hash(file_path))
+        return {"success": True, "replaced": changed.replaced}
     except Exception as e:
         return {"error": str(e)}
 
@@ -267,7 +321,7 @@ def delete(
     try:
         paths_to_delete = safe_paths(path, removing=True)
         failed = []
-        for p in paths_to_delete:
+        for p in until_stopped(paths_to_delete):
             try:
                 if not p.exists():
                     failed.append(
@@ -277,6 +331,9 @@ def delete(
                         }
                     )
                     continue
+
+                was_folder = p.is_dir()
+                known = None if was_folder else changes.known_hash(p)  # Before it is forgotten.
 
                 # Filesystem operation
                 if p.is_file():
@@ -289,6 +346,7 @@ def delete(
                 else:  # Broken symlinks etc.
                     p.unlink()
 
+                changes.note("delete", p, hash=known, folder=was_folder)
                 file_index.forget(p)
 
             except OSError as e:
@@ -327,7 +385,7 @@ def copy_file(
             dest_path.mkdir(parents=True, exist_ok=True)
 
         failed = []
-        for src_path in src_paths:
+        for src_path in until_stopped(src_paths):
             if not src_path.is_file():
                 failed.append(
                     {
@@ -343,7 +401,8 @@ def copy_file(
                 final_dest.parent.mkdir(parents=True, exist_ok=True)
 
                 # 1. Perform the filesystem copy
-                shutil.copy2(src_path, final_dest)
+                written = shutil.copy2(src_path, final_dest)
+                changes.note("copy", written, was=src_path, hash=changes.known_hash(src_path))
 
                 # 2. Re-scan the new file to update the database
                 _reindex(final_dest)
@@ -381,7 +440,7 @@ def move(
                 }
             dest_path.mkdir(parents=True, exist_ok=True)
 
-        for src_path in src_paths:
+        for src_path in until_stopped(src_paths):
             if not src_path.exists():
                 failed.append(
                     {
@@ -395,7 +454,10 @@ def move(
                     dest_path / src_path.name if dest_path.is_dir() else dest_path
                 )
 
+                _not_into_itself(src_path, final_dest)
+                was_folder, known = src_path.is_dir(), changes.known_hash(src_path)
                 moved_to = shutil.move(src_path, final_dest)
+                _note_move(src_path, moved_to, known, was_folder)
                 file_index.relocate(src_path, Path(moved_to))
 
             except Exception as e:
@@ -419,7 +481,7 @@ def batch_move(moves: List[Move], full_path: FullPath = False):
     """Move or rename several files and folders, each to its own place. Lists any that failed."""
     try:
         failed = []
-        for item in moves:
+        for item in until_stopped(moves):
             item_src, item_dest = item.get("src"), item.get("dest")
             if not item_src or not item_dest:
                 failed.append({"error": "Missing 'src' or 'dest' in a batch item."})
@@ -435,9 +497,12 @@ def batch_move(moves: List[Move], full_path: FullPath = False):
                     )
                     continue
 
+                _not_into_itself(src_path, dest_path)
                 dest_path.parent.mkdir(parents=True, exist_ok=True)
                 # An existing folder as destination means "move into it".
+                was_folder, known = src_path.is_dir(), changes.known_hash(src_path)
                 moved_to = shutil.move(src_path, dest_path)
+                _note_move(src_path, moved_to, known, was_folder)
                 file_index.relocate(src_path, Path(moved_to))
 
             except Exception as e:
@@ -552,6 +617,11 @@ def deduplicate_uploads(directory: str) -> Dict[str, Any]:
     """Delete identical copies directly in a folder, keeping the oldest of each. Says how much space was freed."""
     try:
         resolved = safe_path(directory)
-        return clean_duplicate_uploads(str(resolved))
+
+        def removed(path: Path, digest: str) -> None:
+            changes.note("delete", path, hash=digest)
+            stop_if_asked()
+
+        return clean_duplicate_uploads(str(resolved), on_removed=removed)
     except Exception as e:
         return {"error": str(e)}

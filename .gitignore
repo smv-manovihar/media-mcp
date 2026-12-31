@@ -15,5 +15,6 @@ wheels/
 /uploads/
 /config/config.json
 /config/mcp_servers.json
+/config/secret.key
 /logs/
 /cache/

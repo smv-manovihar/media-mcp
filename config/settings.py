@@ -2,11 +2,14 @@ import json
 import fnmatch
 import os
 import re
+import threading
 import time
 from functools import lru_cache
 from pathlib import Path, PurePath
 from dataclasses import dataclass, field
-from typing import List, Any, Tuple, Optional
+from typing import Any, Callable, List, Optional, Tuple
+
+from config import saving
 
 # --- Constants and Setup ---
 CONFIG_DIR = Path(__file__).parent
@@ -375,6 +378,34 @@ def fetch_provider_models(provider: str, api_key: str = "", base_url: str = "", 
 
 
 # --- Configuration Management ---
+def _model_entries(saved: Any) -> List[dict]:
+    """The saved list of models, without what a hand-edited file may have wrong in it."""
+    return [
+        {key: entry[key] for key in ("provider_id", "id", "base_url") if isinstance(entry.get(key), str)}
+        for entry in (saved if isinstance(saved, list) else [])
+        if isinstance(entry, dict) and entry.get("provider_id") in PROVIDER_DEFAULTS
+        and isinstance(entry.get("id"), str) and entry["id"]
+    ]
+
+
+def _own_address(provider: str, address: Any) -> str:
+    """The address if it is another one than the provider's official one, else ""."""
+    address = address.strip() if isinstance(address, str) else ""
+    default = PROVIDER_DEFAULTS.get(provider, PROVIDER_DEFAULTS["custom"])["base_url"]
+    return "" if address.rstrip("/") == default.rstrip("/") else address
+
+
+def _saved_addresses(llm_data: dict) -> dict:
+    """Each provider's own address. Older files only have it in the lists of models."""
+    saved = llm_data.get("addresses")
+    if not isinstance(saved, dict):
+        saved = {}
+        for entry in [*_model_entries(llm_data.get("recent")), *_model_entries(llm_data.get("pinned"))]:
+            saved.setdefault(entry["provider_id"], entry.get("base_url", ""))
+            saved[entry["provider_id"]] = saved[entry["provider_id"]] or entry.get("base_url", "")
+    return {p: _own_address(p, a) for p, a in saved.items() if p in PROVIDER_DEFAULTS and _own_address(p, a)}
+
+
 def resolve_saved(path: str) -> Path:
     """
     The real location of a folder or file in the settings. Asking Windows for it is
@@ -396,6 +427,16 @@ MIN_CONTEXT_LENGTH = 2048
 DEFAULT_CONTEXT_LIMIT = 128_000
 
 
+def _device_entries(value: Any) -> List[dict]:
+    """The connected devices. Anything that isn't one is left out."""
+    entries = value if isinstance(value, list) else []
+    return [
+        {"id": d["id"], "name": str(d.get("name", ""))[:100],
+         **{when: d[when] if isinstance(d.get(when), int) else 0 for when in ("first_seen", "last_seen")}}
+        for d in entries if isinstance(d, dict) and isinstance(d.get("id"), str)
+    ]
+
+
 @dataclass
 class Config:
     """
@@ -407,6 +448,12 @@ class Config:
     user_media_index_allowed_paths: List[Path] = field(default_factory=list)
     user_exclusion_paths: List[str] = field(default_factory=list)
     open_to_network: bool = False  # Whether other devices can open the app.
+    devices: List[dict] = field(default_factory=list)  # The connected ones, see api/access.py.
+    ask_first: bool = True  # In chats from before each had a mode of its own.
+    last_mode: str = ""  # Of client.asking.MODES. The one that was chosen last, for new chats.
+    last_outside: Optional[bool] = None  # The same for asking to read files outside the folders. See client/asking.py.
+    always_allow: List[str] = field(default_factory=list)  # Kinds of changes that don't need a yes, see client/always.py.
+    always_read: List[Path] = field(default_factory=list)  # Outside the allowed folders, and only to read.
 
     # LLM Settings
     llm_provider: str = "openai"
@@ -418,6 +465,11 @@ class Config:
     llm_context_limit: int = DEFAULT_CONTEXT_LIMIT  # For the other providers.
     llm_keys: dict = field(default_factory=dict)
     llm_models: dict = field(default_factory=dict)
+    # Each provider's address where it isn't the official one. llm_base_url is that of the provider in use.
+    llm_addresses: dict = field(default_factory=dict)
+    # Chat models to choose from quickly: {"provider_id", "id"}, and "base_url" for a server of one's own.
+    llm_pinned: List[dict] = field(default_factory=list)  # In the order they were pinned.
+    llm_recent: List[dict] = field(default_factory=list)  # The newest first.
     llm_custom_instructions: str = ""
     llm_system_prompt: str = ""
     # Send attached images to the chat model: "auto", "always" or "never".
@@ -427,6 +479,8 @@ class Config:
     vision_provider: str = ""
     vision_model: str = ""
     vision_enabled: bool = False
+    # The provider in use when the file was read.
+    loaded_provider: Optional[str] = field(default=None, compare=False, repr=False)
 
     def __post_init__(self):
         # Keep custom instructions and legacy system prompt synchronized
@@ -484,6 +538,46 @@ class Config:
         if self.llm_provider == provider:
             self.llm_model = model
 
+    def get_address_for_provider(self, provider: str) -> str:
+        """The provider's own address, or "" for the official one."""
+        if provider == self.llm_provider:
+            return self.llm_base_url or ""
+        return self.llm_addresses.get(provider, "")
+
+    def set_address_for_provider(self, provider: str, address: str) -> None:
+        """Keeps the address for this provider. "" is the official one."""
+        own = _own_address(provider, address)
+        if own:
+            self.llm_addresses[provider] = own
+        else:
+            self.llm_addresses.pop(provider, None)
+        if provider == self.llm_provider:
+            self.llm_base_url = own or PROVIDER_DEFAULTS[provider]["base_url"]
+
+    def switch_provider(self, provider: str) -> None:
+        """Makes this the provider in use, with its own key and address."""
+        self.set_address_for_provider(self.llm_provider, self.llm_base_url)
+        address = self.llm_addresses.get(provider) or PROVIDER_DEFAULTS[provider]["base_url"]
+        self.llm_provider, self.llm_base_url = provider, address
+        self.llm_api_key = self.llm_keys.get(provider, "")
+
+    def keep_addresses(self) -> None:
+        """
+        Before saving: llm_addresses follows llm_base_url, which the Streamlit app writes. When that app
+        switches the provider, it puts the official address there, which must not take the place of the
+        provider's own: its key is for that one.
+        """
+        provider = self.llm_provider
+        switched = self.loaded_provider not in (None, provider)
+        if switched and not _own_address(provider, self.llm_base_url) and provider in self.llm_addresses:
+            self.llm_base_url = self.llm_addresses[provider]
+        own = _own_address(provider, self.llm_base_url)
+        if own:
+            self.llm_addresses[provider] = own
+        else:
+            self.llm_addresses.pop(provider, None)
+        self.loaded_provider = provider
+
     def get(self, key: str, default: Any = None) -> Any:
         if hasattr(self, key):
             return getattr(self, key)
@@ -512,6 +606,12 @@ class Config:
                 ],
                 "exclusion_paths": self.user_exclusion_paths,
                 "open_to_network": self.open_to_network,
+                "devices": self.devices,
+                "ask_first": self.ask_first,
+                "last_mode": self.last_mode,
+                "last_outside": self.last_outside,
+                "always_allow": self.always_allow,
+                "always_read": [str(p) for p in self.always_read],
             },
             "llm": {
                 "provider": self.llm_provider,
@@ -522,7 +622,10 @@ class Config:
                 "context_length": self.llm_context_length,
                 "context_limit": self.llm_context_limit,
                 "keys": self.llm_keys,
+                "addresses": self.llm_addresses,
                 "models": getattr(self, "llm_models", {}),
+                "pinned": self.llm_pinned,
+                "recent": self.llm_recent,
                 "custom_instructions": self.llm_custom_instructions,
                 "system_prompt": self.llm_custom_instructions,
                 "image_input": self.llm_image_input,
@@ -567,6 +670,14 @@ class Config:
         elif model_name and provider not in llm_models:
             llm_models[provider] = model_name
 
+        base_url = llm_data.get("base_url", "")
+        base_url = base_url if isinstance(base_url, str) else ""
+        addresses = _saved_addresses(llm_data)
+        if _own_address(provider, base_url):
+            addresses[provider] = _own_address(provider, base_url)
+        else:
+            addresses.pop(provider, None)
+
         custom_instructions = llm_data.get(
             "custom_instructions", llm_data.get("system_prompt", "")
         )
@@ -596,15 +707,25 @@ class Config:
                 )
             ),
             open_to_network=user_data.get("open_to_network") is True,
+            devices=_device_entries(user_data.get("devices")),
+            ask_first=user_data.get("ask_first") is not False,
+            last_mode=user_data.get("last_mode") if user_data.get("last_mode") in ("deny", "ask", "go", "auto", "look") else "",
+            last_outside=user_data.get("last_outside") if isinstance(user_data.get("last_outside"), bool) else None,
+            always_allow=[str(kind) for kind in user_data.get("always_allow") or []],
+            always_read=_parse_paths(user_data.get("always_read") or []),
             llm_provider=provider,
             llm_model=model_name,
-            llm_base_url=llm_data.get("base_url", ""),
+            llm_base_url=base_url,
+            llm_addresses=addresses,
+            loaded_provider=provider,
             llm_api_key=api_key,
             llm_temperature=llm_temperature,
             llm_context_length=tokens("context_length", DEFAULT_CONTEXT_LENGTH),
             llm_context_limit=tokens("context_limit", DEFAULT_CONTEXT_LIMIT),
             llm_keys=llm_keys,
             llm_models=llm_models,
+            llm_pinned=_model_entries(llm_data.get("pinned")),
+            llm_recent=_model_entries(llm_data.get("recent")),
             llm_custom_instructions=custom_instructions,
             llm_system_prompt=custom_instructions,
             llm_image_input=(
@@ -652,10 +773,14 @@ def _ensure_config_file() -> None:
         )
 
 
+_settings_lock = threading.RLock()
+
+
 def load_config(verbose: bool = False) -> Config:
     """Loads the configuration from config.json into a Config object."""
     _ensure_config_file()
-    raw_data = json.loads(CONFIG_FILE_PATH.read_text())
+    with _settings_lock:
+        raw_data = json.loads(saving.read(CONFIG_FILE_PATH))
     cfg = Config.from_dict(raw_data)
 
     if verbose:
@@ -682,8 +807,22 @@ def save_config(config: Config) -> None:
     """Saves a Config object to the config.json file."""
     if not isinstance(config, Config):
         raise TypeError("save_config expects a Config object")
+    config.keep_addresses()
     data_to_save = config.to_dict()
-    CONFIG_FILE_PATH.write_text(json.dumps(data_to_save, indent=4, cls=PathEncoder))
+    with _settings_lock:
+        saving.write(CONFIG_FILE_PATH, json.dumps(data_to_save, indent=4, cls=PathEncoder))
+
+
+def update_config(change: Callable[[Config], None]) -> Config:
+    """
+    Change some settings. Only one at a time, so that two changes don't undo each other. If the file
+    can't be read, that is an error, and it stays as it is.
+    """
+    with _settings_lock:
+        config = load_config()
+        change(config)
+        save_config(config)
+        return config
 
 
 def compile_exclusions(config: Config) -> Tuple[frozenset, tuple]:

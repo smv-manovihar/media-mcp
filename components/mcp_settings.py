@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 import streamlit as st
 
 from client.mcp_hub import McpHub, ServerStatus
-from components.tool_calls import tool_title
+from client.tool_names import tool_title
 from config.mcp_servers import (
     MAX_DESCRIPTION,
     McpConfigError,

@@ -11,12 +11,11 @@ from typing import Any, List, Dict, Optional
 from uuid import uuid4
 from PIL import Image, ImageOps
 from client.agent import get_hub
-from client.asking import Allowed, PageAsking, continue_after
+from client.asking import Allowed, PageAsking
 from client.chat_names import name_new_chat
 from client.capabilities import describe_for_user, list_capabilities
 from client.runner import Event, Run
 from client.segments import Photos, Text, split
-from components.change_card import ask_change
 from components.file_access import (
     allowed_in_chat,
     ask_permission,
@@ -413,13 +412,6 @@ def handle_user_input(agent: Any, welcome: Any, chat: Any, retry_spot: Any = Non
     )
 
     chat_id = st.session_state.get("active_session_id")
-    pending = st.session_state.get("waiting_change")
-    if pending and (user_input or pending["chat_id"] != chat_id):
-        del st.session_state["waiting_change"]  # Nothing happens without their yes.
-        pending = None
-    if pending and st.session_state.messages and st.session_state.messages[-1].get("failed"):
-        _show_change(agent, chat, pending)
-        return
     if not user_input:
         waiting = st.session_state.get("waiting_message")
         if waiting and waiting["chat_id"] != chat_id:
@@ -446,7 +438,6 @@ def handle_user_input(agent: Any, welcome: Any, chat: Any, retry_spot: Any = Non
             _show_retry(retry_spot, chat_id)
         return
     st.session_state.pop("waiting_message", None)
-    st.session_state.pop("chosen_change", None)
 
     files = getattr(user_input, "files", []) or []
     prompt = (getattr(user_input, "text", "") or "").strip()
@@ -475,22 +466,6 @@ def handle_user_input(agent: Any, welcome: Any, chat: Any, retry_spot: Any = Non
         st.rerun()
     with chat:
         _send_message(agent, prompt, saved_paths, mentioned, ask, "no")
-
-
-def _show_change(agent: Any, chat: Any, pending: Dict[str, Any]) -> None:
-    """Ask about the change that the last answer waits for, and go on with what the user chose."""
-    card = st.empty()
-    with card.container():
-        agreed = ask_change(pending["waits"].change)
-    if agreed is None:
-        return
-    card.empty()
-    del st.session_state["waiting_change"]
-    st.session_state.chosen_change = (pending["chat_id"], pending["waits"], agreed)
-    _prepare_retry(pending["chat_id"])
-    st.session_state.pop("retry_chat", None)
-    with chat:
-        _retry(agent, pending["chat_id"])
 
 
 def _locate(uploaded_file: Any, until: float = float("inf")) -> Path:
@@ -765,15 +740,10 @@ def _process_agent_response(agent: Any, resume: Optional[Dict[str, Any]] = None)
     """
     messages = st.session_state.messages
     chat_id = st.session_state.get("active_session_id")
-    chosen_in, waited, agreed = st.session_state.pop("chosen_change", (None, None, False))
-    if chosen_in != chat_id or not resume:
-        waited = None  # A choice counts only for the answer that asked.
-    if waited:
-        resume = continue_after(resume, waited, agreed)
     answer_id = uuid4().hex
     asking = PageAsking(
         answer_id, (messages[-1].get("id") or "") if messages else "",
-        Allowed.in_chat(chat_id) if chat_id else None, is_this_computer(), waited, agreed,
+        Allowed.in_chat(chat_id) if chat_id else None, is_this_computer(),
     )
     run = Run(agent, chat_id, messages, resume, asking=asking)
     with st.chat_message("assistant"):
@@ -795,12 +765,6 @@ def _process_agent_response(agent: Any, resume: Optional[Dict[str, Any]] = None)
                     access.open_folder(answer_id, asking.folder)
                 _run_coro_in_fresh_loop(follow())
         finally:
-            if run.waits and run.message:
-                # Told to the model if the card is lost, such as by a reload, and it is retried.
-                run.message["steps"] = continue_after(run.message, run.waits, None)["steps"]
-                if run.message.get("id"):
-                    chat_store.mark_failed(run.message["id"], run.message["steps"])
-                st.session_state.waiting_change = {"chat_id": chat_id, "waits": run.waits}
             if run.message:
                 messages.append(run.message)
                 live.finish(run.message)

@@ -33,7 +33,7 @@ Your library is indexed right on your machine for fast, private search. The LLM 
   - Browse, search, and get info about files and folders by asking in chat
   - Create folders, read documents, change parts of text files, copy, move, rename, and delete files
   - Works only with the folders and files you explicitly allow, for safety
-  - Asks before it moves, renames, overwrites or deletes: you see what would happen, and nothing is done until you say yes
+  - Moves, renames, edits and replaces files right away. The assistant is told to ask you in the chat before it deletes anything
   - Two ways to use a file from anywhere else, both read-only: attach it, which lets the assistant read it in that chat, or write its full path in a message and choose whether to allow it once or for that chat
   - Reads common formats: PDFs, Word, Excel, PowerPoint, CSV, notebooks, archives, and code/text files
   - Cleans up identical copies in a folder when you ask
@@ -159,9 +159,9 @@ The app starts its MCP servers itself, so there is nothing else to run. `launch.
 
 The **MediaMCP chat interface** will open in your browser at `http://localhost:8501`. 🎉
 
-#### Confirmations ✅
+#### File changes 📝
 
-Before a tool changes your files, the app shows what it would do and waits for **Do it** or **No**. The answer pauses and goes on once you choose; if you write something else or reload the page, the change isn't made. Creating a folder doesn't ask. Tools of servers you add ask unless they say that they only read.
+The assistant moves, renames, edits and replaces files in your allowed folders right away. Before it deletes something, it is told to say what would go and to wait for your yes in the chat. That is an instruction to the AI model, not a lock in the app, and deleted files don't go to the recycle bin. So allow only folders you have a copy of, or switch off tools like `delete` under **🔌 Tools**.
 
 #### Use it from your phone or another computer 📱
 

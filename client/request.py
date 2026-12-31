@@ -15,9 +15,8 @@ from servers.access import can_read, shown
 from utils.attachments import is_copy
 
 
-def instructions(config, hub: McpHub, asks: bool = False, folder: str = "", confirms: bool = False) -> SystemMessage:
+def instructions(config, hub: McpHub, asks: bool = False, folder: str = "") -> SystemMessage:
     """`asks` is whether the assistant can ask with choices and link to places in the app.
-    `confirms` is whether the app asks the user before changes.
     `folder` is the one that the user opened for this chat."""
     # Without the time, which every message has. Providers reuse what they have read
     # before up to the first difference, so this would make them read it all again.
@@ -27,7 +26,7 @@ def instructions(config, hub: McpHub, asks: bool = False, folder: str = "", conf
     custom = (
         getattr(config, "llm_custom_instructions", None) or getattr(config, "llm_system_prompt", "")
     ).strip()
-    base = prompts.build_system_prompt(custom, describe_for_model(list_capabilities(hub)), asks, confirms)
+    base = prompts.build_system_prompt(custom, describe_for_model(list_capabilities(hub)), asks)
     return SystemMessage("\n\n".join(filter(None, [base, today, working_folder.describe(folder)])))
 
 

@@ -1,4 +1,4 @@
-"""The Streamlit app changes nothing without a yes: it pauses the answer, asks, and goes on."""
+"""The Streamlit app makes changes right away. Before deleting, the assistant asks in the chat."""
 import asyncio
 import sys
 import unittest
@@ -13,8 +13,8 @@ from langchain_core.tools import tool
 from streamlit.testing.v1 import AppTest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from client import always, asking, runner
-from client.asking import AskFirst, Allowed, PageAsking, ask_user, continue_after
+from client import always, prompts, runner
+from client.asking import AskFirst, Allowed, PageAsking, ask_user
 from client.direct_images import ChatContext
 from client.runner import Run
 from components import chat as chat_page
@@ -98,12 +98,9 @@ class PageFolders(Folders):
 
 
 class PageAskingTest(PageFolders):
-    def answer(self, agent, resume=None, waited=None, agreed=False):
-        if waited:
-            resume = continue_after(resume, waited, agreed)
-        page = PageAsking("answer", "message", self.allowed, True, waited, agreed)
-        messages = [m for m in chat_store.get_session_messages(self.chat) if not m["failed"]][:1]
-        run = Run(agent, self.chat, messages, resume, asking=page)
+    def answer(self, *answers, mode=""):
+        messages = chat_store.get_session_messages(self.chat)[:1]
+        run = Run(self.agent(*answers), self.chat, messages, asking=PageAsking("answer", "message", Allowed(mode=mode)))
 
         async def go():
             with access.answering("answer"):
@@ -114,100 +111,33 @@ class PageAskingTest(PageFolders):
         asyncio.run(asyncio.wait_for(go(), 30))
         return run
 
-    def setUp(self):
-        super().setUp()
-        self.allowed = Allowed()
-
-    def go_on(self, agent, run, agreed=True):
-        return self.answer(agent, run.message, run.waits, agreed)
-
     def told(self):
         return [m.text for m in self.model.seen[-1] if isinstance(m, ToolMessage)]
 
-    def test_a_delete_waits_and_then_removes_only_that(self):
-        agent = self.agent(call(1, "delete", path=self.a), call(2, "delete", path=self.a), AIMessage("Done"))
-        run = self.answer(agent)
-        self.assertEqual(sorted(self.files()), ["a.txt", "b.txt"])
-        self.assertIn("a.txt", run.waits.change["title"])
-        self.assertTrue(run.message["failed"])
-        self.assertNotIn("ask_user", self.model.offered)
-        run = self.go_on(agent, run)
-        self.assertEqual(sorted(self.files()), ["b.txt"])
-        self.assertEqual((run.waits, run.message["failed"]), (None, False))
-        self.assertEqual(len(chat_store.get_session_messages(self.chat)), 2)
-
-    def test_no_tells_the_model_and_the_same_call_is_not_asked_again(self):
-        agent = self.agent(call(1, "delete", path=self.a), call(2, "delete", path=self.a), AIMessage("Fine"))
-        run = self.go_on(agent, self.answer(agent), agreed=False)
-        self.assertEqual(sorted(self.files()), ["a.txt", "b.txt"])
-        self.assertIsNone(run.waits)
-        self.assertEqual([("said no" in words) for words in self.told()], [True, True])
-
-    def test_other_arguments_ask_again(self):
-        agent = self.agent(call(1, "delete", path=self.a), call(2, "delete", path=self.b))
-        run = self.go_on(agent, self.answer(agent))
-        self.assertIn("b.txt", run.waits.change["title"])
-        self.assertEqual(sorted(self.files()), ["a.txt", "b.txt"])
-
-    def test_a_target_that_changed_meanwhile_asks_again(self):
+    def test_changes_are_made_right_away(self):
         folder = self.make("Goa/")[0]
-        agent = self.agent(call(1, "move", src=self.a, dest=folder), call(2, "move", src=self.a, dest=folder))
-        run = self.answer(agent)
-        first = run.waits.change
-        Path(folder).rmdir()
-        Path(folder).write_text("now a file that the move would replace")
-        run = self.go_on(agent, run)
-        self.assertNotEqual(run.waits.change, first)
-        self.assertEqual(Path(folder).read_text(), "now a file that the move would replace")
-        self.assertTrue(Path(self.a).exists())
+        both = calls(call(1, "move", src=self.a, dest=folder), call(2, "write_file", path=self.b, content="new", overwrite=True))
+        run = self.answer(both, AIMessage("Done"))
+        self.assertFalse(run.message["failed"])
+        self.assertTrue((Path(folder) / "a.txt").exists())
+        self.assertEqual(Path(self.b).read_text(), "new")
+        self.assertNotIn("ask_user", self.model.offered)
 
-    def test_each_of_two_changes_needs_its_own_yes(self):
-        both = calls(call(1, "delete", path=self.a), call(2, "delete", path=self.b))
-        again = calls(call(3, "delete", path=self.a), call(4, "delete", path=self.b))
-        agent = self.agent(both, again, call(5, "delete", path=self.b), AIMessage("Done"))
-        run = self.answer(agent)
-        self.assertEqual(sorted(self.files()), ["a.txt", "b.txt"])
-        run = self.go_on(agent, run)
+    def test_a_delete_that_the_user_agreed_to_in_the_chat_runs(self):
+        run = self.answer(call(1, "delete", path=self.a), AIMessage("Done"))
+        self.assertFalse(run.message["failed"])
         self.assertEqual(sorted(self.files()), ["b.txt"])
-        run = self.go_on(agent, run)
-        self.assertEqual(sorted(self.files()), [])
-        self.assertIsNone(run.waits)
 
-    def test_overwriting_waits(self):
-        write = dict(path=self.a, content="new", overwrite=True)
-        agent = self.agent(call(1, "write_file", **write), call(2, "write_file", **write), AIMessage("Done"))
-        run = self.answer(agent)
-        self.assertEqual(Path(self.a).read_text(), "a.txt")
-        self.assertTrue(run.waits.change["diff"]["rows"])
-        self.go_on(agent, run)
-        self.assertEqual(Path(self.a).read_text(), "new")
-
-    def test_a_lost_card_leaves_it_undone_and_a_retry_asks_again(self):
-        agent = self.agent(call(1, "delete", path=self.a), call(2, "delete", path=self.a))
-        run = self.answer(agent)
-        saved = chat_store.get_session_messages(self.chat)[-1]
-        self.assertTrue(saved["failed"])
-        run = self.answer(agent, {**saved, "steps": continue_after(saved, run.waits, None)["steps"]})
-        self.assertIsNotNone(run.waits)
-        self.assertEqual(sorted(self.files()), ["a.txt", "b.txt"])
-
-    def test_reading_does_not_ask(self):
-        run = self.answer(self.agent(call(1, "list_directory", path=str(self.base)), AIMessage("Two")))
-        self.assertIsNone(run.waits)
-        self.assertIn("a.txt", self.told()[0])
-
-    def test_the_saved_mode_of_a_chat_counts(self):
+    def test_a_chat_that_changes_nothing_keeps_to_that(self):
         for mode, words in (("look", "only look"), ("deny", "allowed before")):
             with self.subTest(mode):
-                self.allowed = Allowed(mode=mode)
-                run = self.answer(self.agent(call(1, "delete", path=self.a), AIMessage("No")))
-                self.assertIsNone(run.waits)
+                self.answer(call(1, "delete", path=self.a), AIMessage("No"), mode=mode)
                 self.assertIn(words, self.told()[0])
                 self.assertEqual(sorted(self.files()), ["a.txt", "b.txt"])
 
-    def test_without_anyone_to_ask_nothing_is_changed(self):
-        agent = self.agent(call(1, "delete", path=self.a), call(2, "list_directory", path=str(self.base)), AIMessage("No"))
+    def test_without_a_page_nothing_is_changed(self):
         messages = chat_store.get_session_messages(self.chat)[:1]
+        agent = self.agent(call(1, "delete", path=self.a), call(2, "list_directory", path=str(self.base)), AIMessage("No"))
 
         async def go():
             async with aclosing(Run(agent, None, messages).events()) as events:
@@ -218,6 +148,12 @@ class PageAskingTest(PageFolders):
         self.assertEqual(sorted(self.files()), ["a.txt", "b.txt"])
         self.assertIn("nobody who can say yes", self.told()[0])
         self.assertIn("a.txt", self.told()[1])
+
+    def test_the_assistant_is_told_to_ask_before_deleting(self):
+        said = prompts.build_system_prompt()
+        self.assertIn("Never delete right away", said)
+        self.assertNotIn("The app shows the user what a tool is about to", said)
+        self.assertNotIn("Never delete right away", prompts.build_system_prompt(asks=True))  # That page asks itself.
 
 
 def page():
@@ -257,33 +193,11 @@ class StreamlitTest(PageFolders):
     def keys(self, app):
         return [button.key for button in app.button]
 
-    def test_do_it(self):
-        app = self.open(call(1, "delete", path=self.a), call(2, "delete", path=self.a), AIMessage("Done"))
-        self.assertEqual(sorted(self.files()), ["a.txt", "b.txt"])
-        self.assertIn("change_yes", self.keys(app))
-        app.run()  # Such as after a click somewhere else.
-        self.assertEqual(sorted(self.files()), ["a.txt", "b.txt"])
-        app.button(key="change_yes").click().run()
-        self.assertFalse(app.exception)
+    def test_no_buttons_are_in_the_way(self):
+        app = self.open(call(1, "delete", path=self.a), AIMessage("Done"))
         self.assertEqual(sorted(self.files()), ["b.txt"])
-        self.assertNotIn("change_yes", self.keys(app))
-
-    def test_no(self):
-        app = self.open(call(1, "delete", path=self.a), AIMessage("Fine"))
-        app.button(key="change_no").click().run()
-        self.assertEqual(sorted(self.files()), ["a.txt", "b.txt"])
-        self.assertNotIn("change_yes", self.keys(app))
-        self.assertEqual(chat_store.get_session_messages(self.chat)[-1]["content"], "Fine")
-
-    def test_a_reload_loses_the_card_and_changes_nothing(self):
-        self.open(call(1, "delete", path=self.a))
-        app = AppTest.from_function(page, default_timeout=60)
-        app.session_state["agent"] = self.agent(call(2, "delete", path=self.a))
-        app.run()
-        self.assertNotIn("change_yes", self.keys(app))
-        app.button(key="retry_answer").click().run()
-        self.assertIn("change_yes", self.keys(app))  # Asked again.
-        self.assertEqual(sorted(self.files()), ["a.txt", "b.txt"])
+        self.assertEqual([key for key in self.keys(app) if key and "change" in key], [])
+        self.assertEqual(chat_store.get_session_messages(self.chat)[-1]["content"], "Done")
 
 
 if __name__ == "__main__":

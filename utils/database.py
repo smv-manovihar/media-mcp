@@ -1,22 +1,44 @@
-import sqlite3, threading, chromadb
+import os, sqlite3, threading, chromadb
 from contextlib import contextmanager
 from pathlib import Path
 
+from chromadb.api.shared_system_client import SharedSystemClient
+
+from utils.shared_lock import SharedLock
+
 # --- Constants ---
 BASE_DIR = Path(__file__).parent.parent
-DB_DIR = BASE_DIR / "database"
+DB_DIR = Path(os.environ.get("MEDIAMCP_DATABASE_DIR") or BASE_DIR / "database")
 CHROMADB_PATH = DB_DIR / "chroma_store"
 SQLITE_PATH = str(DB_DIR / "files.sqlite")
 
 DB_DIR.mkdir(parents=True, exist_ok=True)
 
 # --- ChromaDB Setup ---
-chroma_client = chromadb.PersistentClient(path=str(CHROMADB_PATH))
-# This collection will only store embeddings for images with cosine distance
-chroma_coll = chroma_client.get_or_create_collection(
-    name="siglip_images", embedding_function=None, metadata={"hnsw:space": "cosine"}
-)
-chroma_lock = threading.Lock()
+def _open_chroma() -> None:
+    global chroma_client, chroma_coll
+    chroma_client = chromadb.PersistentClient(path=str(CHROMADB_PATH))
+    # This collection will only store embeddings for images with cosine distance
+    chroma_coll = chroma_client.get_or_create_collection(
+        name="siglip_images", embedding_function=None, metadata={"hnsw:space": "cosine"}
+    )
+
+
+def _reopen_chroma() -> None:
+    """
+    Read the folder again. A client keeps its search index in memory, so after another process has
+    written it wouldn't find the new vectors, and its next write would drop them from the index.
+    """
+    for system in list(SharedSystemClient._identifier_to_system.values()):
+        system.stop()
+    SharedSystemClient.clear_system_cache()
+    _open_chroma()
+
+
+# Chroma doesn't guard its folder against a second process, so every use of it goes through this.
+chroma_lock = SharedLock(DB_DIR / "write.lock", taken_over=_reopen_chroma)
+with chroma_lock:
+    _open_chroma()
 
 
 # --- SQLiteDB Connection Class ---
@@ -249,5 +271,8 @@ def _initialize_schema():
 
 
 # Run schema setup when the module is imported
-_initialize_schema()
+# Two processes that start together must not both migrate it. Not chroma_lock: a process can
+# hold a write to the database while it waits for that one.
+with SharedLock(DB_DIR / "schema.lock"):
+    _initialize_schema()
 

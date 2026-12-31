@@ -50,7 +50,15 @@ def _compiled_filter(config) -> Any:
         return None, None
 
 
-def _walk_files_pruned(root: str, compiled, has_filter: bool):
+def _roots(config, paths: List[str]) -> tuple:
+    if config is None:
+        return ()
+    from config.settings import exclusion_roots
+
+    return exclusion_roots(config, paths)
+
+
+def _walk_files_pruned(root: str, compiled, has_filter: bool, roots: tuple = ()):
     """
     Yield absolute file paths under root, pruning excluded directories
     top-down so we never descend into e.g. .git / node_modules / Windows.
@@ -71,7 +79,7 @@ def _walk_files_pruned(root: str, compiled, has_filter: bool):
             kept = []
             for d in dirnames:
                 try:
-                    if should_exclude_compiled(_Path(current) / d, names, globs):
+                    if should_exclude_compiled(_Path(current) / d, names, globs, roots):
                         continue
                 except Exception:
                     pass
@@ -81,7 +89,7 @@ def _walk_files_pruned(root: str, compiled, has_filter: bool):
             fp = os.path.join(current, fn)
             if has_filter:
                 try:
-                    if should_exclude_compiled(_Path(fp), names, globs):
+                    if should_exclude_compiled(_Path(fp), names, globs, roots):
                         continue
                 except Exception:
                     pass
@@ -96,12 +104,13 @@ def _walk_files_pruned(root: str, compiled, has_filter: bool):
 
 def list_images(paths: List[str], config: Any = None) -> List[str]:
     compiled, has_filter = _compiled_filter(config)
+    roots = _roots(config, paths)
     images = []
     for p in paths:
         path_obj = Path(p)
         if path_obj.is_dir():
             try:
-                for fp in _walk_files_pruned(str(path_obj), compiled, has_filter):
+                for fp in _walk_files_pruned(str(path_obj), compiled, has_filter, roots):
                     if Path(fp).suffix.lower() in IMAGE_EXTENSIONS:
                         images.append(fp)
             except (PermissionError, OSError):
@@ -113,9 +122,7 @@ def list_images(paths: List[str], config: Any = None) -> List[str]:
                     from config.settings import should_exclude_compiled
 
                     try:
-                        if should_exclude_compiled(
-                            Path(s), compiled[0], compiled[1]
-                        ):
+                        if should_exclude_compiled(Path(s), *compiled, roots):
                             continue
                     except Exception:
                         pass
@@ -145,13 +152,14 @@ def list_all_files(paths: List[str], config: Any = None) -> List[str]:
     much faster than listing everything and filtering afterwards.
     """
     compiled, has_filter = _compiled_filter(config)
+    roots = _roots(config, paths)
     all_files = []
     for p in paths:
         path_obj = Path(p)
         if path_obj.is_dir():
             try:
                 all_files.extend(
-                    _walk_files_pruned(str(path_obj), compiled, has_filter)
+                    _walk_files_pruned(str(path_obj), compiled, has_filter, roots)
                 )
             except (PermissionError, OSError):
                 # Skip directories we can't access
@@ -162,7 +170,7 @@ def list_all_files(paths: List[str], config: Any = None) -> List[str]:
                 from config.settings import should_exclude_compiled
 
                 try:
-                    if should_exclude_compiled(Path(s), compiled[0], compiled[1]):
+                    if should_exclude_compiled(Path(s), *compiled, roots):
                         continue
                 except Exception:
                     pass

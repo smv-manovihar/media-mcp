@@ -10,6 +10,7 @@ from helpers.helpers import sha256_file, list_all_files, get_file_type
 from config.settings import (
     load_config,
     compile_exclusions,
+    exclusion_roots,
     should_exclude_compiled,
 )
 
@@ -54,10 +55,11 @@ def scan_files(
     scan_paths_abs = [os.path.abspath(p) for p in scan_paths]
     config = load_config()
     excl_names, excl_globs = compile_exclusions(config)
+    roots = exclusion_roots(config, scan_paths_abs)
 
     def _excluded(abs_path: str) -> bool:
         try:
-            return should_exclude_compiled(Path(abs_path), excl_names, excl_globs)
+            return should_exclude_compiled(Path(abs_path), excl_names, excl_globs, roots)
         except Exception:
             return True
 

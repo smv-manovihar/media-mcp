@@ -46,9 +46,9 @@ def _reindex(path: Path) -> None:
         # Imported here because it loads torch, which takes a long time.
         from utils import image_search_utils
 
-        image_search_utils.scan_images([str(path)])
+        image_search_utils.scan_images([str(path)], prune=None)
     else:
-        file_utils.scan_files([str(path)])
+        file_utils.scan_files([str(path)], prune=None)
 
 
 def _not_into_itself(src: Path, dest: Path) -> None:

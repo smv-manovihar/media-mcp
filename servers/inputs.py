@@ -21,4 +21,7 @@ MinWidth = Annotated[Optional[int], Field(description="In pixels")]
 MinHeight = Annotated[Optional[int], Field(description="In pixels")]
 HasGps = Annotated[Optional[bool], Field(description="True for only photos with a location, false for only those without")]
 TopK = Annotated[int, Field(description="How many of the best matches to consider, at most 25")]
-MinScore = Annotated[Optional[float], Field(description="Leave out matches less similar than this, 0.0 to 1.0")]
+MinScore = Annotated[Optional[float], Field(description=(
+    "Leave out matches less similar than this. Usually not needed: with words, even a good match often "
+    "scores only about 0.1; between photos scores are much higher."
+))]

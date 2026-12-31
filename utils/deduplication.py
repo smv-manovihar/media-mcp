@@ -4,6 +4,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from utils import file_index
+
 
 def hash_file(file_path: Path, chunk_size: int = 1024 * 1024, deadline: Optional[float] = None) -> str:
     """Compute SHA-256 hash of a file on disk in chunks. TimeoutError after `deadline` (time.monotonic)."""
@@ -68,6 +70,7 @@ def clean_duplicate_uploads(
             continue
         removed_count += 1
         bytes_reclaimed += size
+        file_index.forget(duplicate)
         if on_removed:
             on_removed(duplicate, digest)
 

@@ -24,10 +24,10 @@ mcp = Server("web", title="Web Search", log_level="WARNING")
 
 # --- NLTK Setup ---
 try:
-    nltk.data.find("tokenizers/punkt")
+    nltk.data.find("tokenizers/punkt_tab")
 except Exception:
-    print("First-time setup: Downloading NLTK 'punkt' model...")
-    nltk.download("punkt")
+    print("First-time setup: Downloading NLTK 'punkt_tab' model...")
+    nltk.download("punkt_tab")
 
 
 try:

@@ -1,3 +1,4 @@
+import importlib
 import sys
 import unittest
 from pathlib import Path
@@ -97,6 +98,19 @@ class WebSearchTest(unittest.TestCase):
 
     def test_being_refused_everywhere_is_said_plainly(self):
         self.assertIn("refusing", web.web_search("x")["error"])
+
+
+class SentenceDataTest(unittest.TestCase):
+    def test_the_data_that_sentence_splitting_needs_is_downloaded(self):
+        def find(name):
+            if name == "tokenizers/punkt_tab":
+                raise LookupError(name)
+
+        with mock.patch("nltk.data.find", find), mock.patch("nltk.download") as download, \
+                mock.patch.dict(sys.modules), mock.patch("servers.web", web):
+            del sys.modules["servers.web"]
+            importlib.import_module("servers.web")
+        download.assert_called_once_with("punkt_tab")
 
 
 class ExaTest(unittest.TestCase):

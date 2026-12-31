@@ -16,6 +16,7 @@ from helpers.helpers import sha256_file, list_images, get_file_type
 from config.settings import (
     load_config,
     compile_exclusions,
+    exclusion_roots,
     should_exclude_compiled,
 )
 
@@ -171,7 +172,11 @@ def _embed_missing(cur, paths: List[str], progress_callback: Any, cancel_event: 
                     print(f"[index] Couldn't analyse {path}: {error}")
                     failed += 1
             if _model is None and failed >= len(batch):
-                return len(todo)  # The model can't be loaded, so no other photo would work either.
+                # Photos are opened before the model is loaded, so these may just have been broken ones.
+                try:
+                    get_model_and_processor()
+                except Exception:
+                    return len(todo)  # The model can't be loaded, so no other photo would work either.
         if progress_callback:
             done = start + len(batch)
             progress_callback(done, len(todo), f"Analysing photos ({done}/{len(todo)})")
@@ -234,10 +239,11 @@ def scan_images(
     scan_paths_abs = [os.path.abspath(p) for p in scan_paths]
     config = load_config()
     excl_names, excl_globs = compile_exclusions(config)
+    roots = exclusion_roots(config, scan_paths_abs)
 
     def _excluded(abs_path: str) -> bool:
         try:
-            return should_exclude_compiled(Path(abs_path), excl_names, excl_globs)
+            return should_exclude_compiled(Path(abs_path), excl_names, excl_globs, roots)
         except Exception:
             return True
 

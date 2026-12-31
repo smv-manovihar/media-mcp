@@ -74,6 +74,39 @@ class FileScannerTest(ScannerTest):
             self.scan()
         self.assertEqual(self.indexed(), ["a.txt"])
 
+    def test_exclusions_ignore_what_the_scanned_folder_is_in(self):
+        root = self.base / "skip" / "library"
+        (root / "skip").mkdir(parents=True)
+        (root / "a.txt").write_text("a")
+        (root / "skip" / "b.txt").write_text("b")
+        for prune in (True, False, True):
+            result = fileops_utils.scan_files([str(root)], prune=prune)
+            with database.db.cursor() as cur:
+                names = [Path(row[0]).name for row in cur.execute("SELECT path FROM files")]
+            self.assertEqual(names, ["a.txt"], result)
+        config = settings.Config(user_allowed_paths=[root])
+        with mock.patch.object(fileops_utils, "load_config", lambda: config):
+            self.assertEqual(fileops_utils.scan_files([], prune=True)["excluded"], 0)
+            # A single file of such a folder.
+            self.assertEqual(fileops_utils.scan_files([str(root / "a.txt")], prune=None)["found"], 1)
+
+    def test_updating_one_file_leaves_the_others_alone(self):
+        from servers import files
+
+        gone, written = self.write("a.txt", "a"), self.write("b.txt", "b")
+        self.scan()
+        gone.unlink()
+        files._reindex(written)
+        self.assertEqual(self.indexed(), ["a.txt", "b.txt"])
+
+    def test_removing_duplicates_updates_the_index(self):
+        from utils.deduplication import clean_duplicate_uploads
+
+        self.write("a.txt"), self.write("b.txt")
+        self.scan()
+        self.assertEqual(clean_duplicate_uploads(str(self.photos))["duplicates_removed"], 1)
+        self.assertEqual(len(self.indexed()), 1)
+
     def test_a_moved_file(self):
         moved = self.write("a.txt")
         self.write("b.txt")
@@ -198,6 +231,22 @@ class ImageScannerTest(ScannerTest):
         self.assertEqual(len(self.vectors), 1)
         self.scan()
         self.assertSearchable(a=8, b=8)
+
+    def test_a_group_of_unreadable_images_does_not_block_the_rest(self):
+        for i in range(8):
+            self.draw(f"a{i}.png", (i, 0, 0))
+        self.draw("b.png", "blue")
+
+        def embed(paths):  # Like the real one, it fails before the model is loaded.
+            if any(Path(p).name.startswith("a") for p in paths):
+                raise OSError("broken image")
+            return np.zeros((len(paths), 4))
+
+        with mock.patch.object(self.module, "embed", embed), \
+                mock.patch.object(self.module, "_model", None), \
+                mock.patch.object(self.module, "get_model_and_processor"):
+            self.assertEqual(self.scan()["skipped_media_count"], 8)
+        self.assertEqual(len(self.vectors), 1)
 
     def test_one_unreadable_image_does_not_block_the_repair(self):
         self.draw("a.png"), self.draw("b.png", "blue")

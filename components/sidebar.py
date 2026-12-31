@@ -18,6 +18,7 @@ from config.settings import (
 )
 from client import chat_names
 from client.agent import get_hub
+from config import key_store
 from config.provider_setup import GUIDES, suggest_model
 from client.image_input import detect_image_support
 from client.memory import model_limit
@@ -411,11 +412,22 @@ def _render_ai_settings():
             saved_key = config.llm_api_key
 
         def _on_key_change():
-            typed_key = st.session_state.get(f"sidebar_api_key_input_{selected_provider}", "").strip()
+            field_key = f"sidebar_api_key_input_{selected_provider}"
+            typed_key = st.session_state.get(field_key, "").strip()
+            if not typed_key:
+                return
             cfg = load_config()
             cfg.set_api_key_for_provider(selected_provider, typed_key)
             if selected_provider == cfg.llm_provider:
                 cfg.llm_api_key = typed_key
+            _persist_config(cfg)
+            st.session_state[field_key] = ""  # The page doesn't keep the key.
+            from client.agent import init_agent
+            init_agent.clear()
+
+        def _on_key_remove():
+            cfg = load_config()
+            cfg.remove_api_key(selected_provider)
             _persist_config(cfg)
             from client.agent import init_agent
             init_agent.clear()
@@ -423,10 +435,15 @@ def _render_ai_settings():
         if requires_key:
             key_label = f"{preset['name']} API Key"
             placeholder_text = f"Enter {preset['name']} API key..."
+            if saved_key:
+                ending = f" ending in {saved_key[-4:]}" if len(saved_key) >= 12 else ""
+                placeholder_text = f"Saved key{ending}. Paste to replace it."
 
-            api_key_val = st.text_input(
+            if selected_provider in config.locked_keys and not saved_key:
+                st.warning(key_store.UNREADABLE)
+
+            st.text_input(
                 key_label,
-                value=saved_key,
                 type="password",
                 placeholder=placeholder_text,
                 key=f"sidebar_api_key_input_{selected_provider}",
@@ -435,13 +452,13 @@ def _render_ai_settings():
                 on_change=_on_key_change,
             )
 
-            if api_key_val:
+            if saved_key:
                 st.caption(f"✓ Connected to **{preset['name']}**")
+                st.button("Remove key", key=f"sidebar_remove_key_{selected_provider}", on_click=_on_key_remove)
             else:
                 label, link = GUIDES[selected_provider].link
                 st.caption(f"⚠️ API key required for **{preset['name']}**. [{label} ↗]({link})")
         else:
-            api_key_val = ""
             st.caption(f"✓ **{preset['name']}** runs locally without an API key.")
 
         # Base URL

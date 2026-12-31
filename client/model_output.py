@@ -4,6 +4,8 @@ import json
 import re
 from typing import Any, Dict, Iterator, Optional, Tuple
 
+from config.key_store import redact
+
 THINKING, TEXT = "thinking", "text"
 
 
@@ -157,7 +159,7 @@ _RATE_LIMIT = re.compile(
 
 def explain_error(error: BaseException) -> str:
     """What went wrong with a request to the model, and what helps."""
-    kind, text = type(error).__name__, str(error)
+    kind, text = type(error).__name__, redact(str(error))
     if _RATE_LIMIT.search(f"{kind}: {text}"):
         return "Rate limit exceeded. Please wait a minute or try a different model."
     if kind == "GraphRecursionError":

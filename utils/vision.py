@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 from typing import Any, Tuple
 
+from config.key_store import redact
 from config.settings import PROVIDER_DEFAULTS
 
 
@@ -165,6 +166,7 @@ def describe_image(file_path: Path, cfg, question: str = "") -> Tuple[str, str]:
             return "", f"empty_response: vision model '{model}' returned no text"
 
     except Exception as e:
+        e = redact(str(e))
         print(f"[Vision Model Error] Failed to query {provider} vision model '{model}': {e}")
         return "", (
             f"query_failed: vision provider '{provider}' model '{model}' error: {e}. "

@@ -126,8 +126,10 @@ def allow_attached(paths: Iterable[Union[str, Path]]) -> None:
 
 def can_open(path: Path) -> bool:
     """Whether a link to this file or folder would work."""
+    from servers.access import holds_settings
+
     path = path.resolve()
-    return path.exists() and (path in _attached or _is_allowed(path))
+    return path.exists() and not holds_settings(path) and (path in _attached or _is_allowed(path))
 
 
 def open_url(path: Path, action: str = "open") -> str:

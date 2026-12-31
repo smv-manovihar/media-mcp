@@ -11,7 +11,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Un
 from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
 
-from config.settings import CONFIG_DIR, CONFIG_FILE_PATH, load_config
+from config.settings import CONFIG_DIR, CONFIG_FILE_PATH, PROJECT_ROOT, load_config
 from utils.folder_guard import SettingsError, make_guard
 
 READ_ONLY = ToolAnnotations(read_only_hint=True)
@@ -20,6 +20,7 @@ DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True)
 
 _in_allowed_folder = make_guard(CONFIG_FILE_PATH)
 _config_dir = CONFIG_DIR.resolve()
+_project_dir = PROJECT_ROOT.resolve()
 
 # Files and folders the user allowed for the message that is being answered.
 # Counted, because two browser tabs can allow the same one at the same time.
@@ -158,16 +159,26 @@ def shown(path: Union[str, Path]) -> str:
 
 
 def holds_settings(path: Union[str, Path]) -> bool:
-    """Whether this is the app's config folder or something in it."""
-    return Path(path).expanduser().resolve().is_relative_to(_config_dir)
+    """Whether this is the app's config folder, something in it, or one of its .env files."""
+    real_path = Path(path).expanduser().resolve()
+    return real_path.is_relative_to(_config_dir) or _is_env_file(real_path)
+
+
+def _is_env_file(real_path: Path) -> bool:
+    """A .env file of this app: in its folder, or above it, where load_dotenv also looks."""
+    # Windows opens the same file for "name::$DATA" and for trailing dots and spaces.
+    name = real_path.name.lower().split(":")[0].rstrip(". ")
+    if not (name.endswith(".env") or name.startswith(".env.")) or name.endswith((".example", ".sample")):
+        return False
+    return real_path.is_relative_to(_project_dir) or _project_dir.is_relative_to(real_path.parent)
 
 
 def safe_path(path: Union[str, Path], removing: bool = False, reading: bool = False) -> Path:
     """
     Resolve a path and allow it only inside a user-approved folder.
 
-    The app's own config folder is always off limits, even inside an approved
-    folder: it holds API keys, and mcp_servers.json lists commands the app runs.
+    The app's own config folder and .env files are always off limits, even inside
+    an approved folder: it holds API keys, and mcp_servers.json lists commands the app runs.
     Pass removing=True when the path will be moved or deleted, so that a parent
     of the config folder is refused as well.
     Pass reading=True only when nothing is changed. That also accepts what the
@@ -189,9 +200,7 @@ def safe_path(path: Union[str, Path], removing: bool = False, reading: bool = Fa
                 f"Access denied: {shown(real_path)} is outside the allowed folders. "
                 "Tell the user to add it or its folder in the sidebar under Settings > Allowed Paths, then ask again."
             ) from None
-    if real_path.is_relative_to(_config_dir) or (
-        removing and _config_dir.is_relative_to(real_path)
-    ):
+    if holds_settings(real_path) or (removing and _config_dir.is_relative_to(real_path)):
         raise PermissionError(f"Access denied: {shown(real_path)} holds MediaMCP's settings")
     return real_path
 

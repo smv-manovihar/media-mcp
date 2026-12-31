@@ -29,7 +29,10 @@ def read(path: Path, encoding: Optional[str] = None) -> str:
 def write(path: Path, text: str, encoding: Optional[str] = None) -> None:
     """In one step, so that nobody ever reads half of it, and a crash can't leave it half written."""
     temporary = path.with_suffix(f".{os.getpid()}.tmp")
-    temporary.write_text(text, encoding=encoding)
+    with temporary.open("w", encoding=encoding) as file:
+        file.write(text)
+        file.flush()
+        os.fsync(file.fileno())  # Or a power cut could leave the new name with nothing in it.
     try:
         _when_free(lambda: os.replace(temporary, path))
     except OSError:

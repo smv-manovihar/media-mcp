@@ -4,6 +4,7 @@ from itertools import groupby
 import streamlit as st
 
 from client.agent import init_agent
+from config import key_store
 from config.provider_setup import GUIDES, ProviderGuide, SetupError, connect
 from config.settings import PROVIDER_DEFAULTS, resolve_api_key
 
@@ -38,6 +39,8 @@ def _render_guide(config, guide: ProviderGuide) -> None:
         key = ""
         if PROVIDER_DEFAULTS[guide.id]["requires_api_key"]:
             saved = bool(resolve_api_key(config, guide.id))
+            if not saved and guide.id in config.locked_keys:
+                st.warning(key_store.UNREADABLE)
             key = st.text_input(
                 f"{guide.name} API key", type="password", autocomplete="off",
                 placeholder="Leave empty to use your saved key" if saved else "Paste your key here",

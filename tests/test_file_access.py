@@ -10,6 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from components import file_access
+from config import settings
 from config.settings import CONFIG_DIR, PROJECT_ROOT, Config
 from servers import access, files
 from utils.folder_guard import SettingsError, make_guard
@@ -117,6 +118,52 @@ class TemporaryAccessTest(unittest.TestCase):
         self.config.write_text("{broken")
         with access.allow_reading([self.note]), self.assertRaises(SettingsError):
             access.safe_path(self.note, reading=True)
+
+
+class EnvFileTest(unittest.TestCase):
+    """The app's .env holds API keys, also when a folder that holds it is allowed."""
+
+    def setUp(self):
+        base = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        self.project = base / "app"
+        (self.project / "sub").mkdir(parents=True)
+        config = base / "config.json"
+        config.write_text(json.dumps({"allowed_paths": [str(base)]}))
+        for patch in (
+            mock.patch.object(access, "_in_allowed_folder", make_guard(config)),
+            mock.patch.object(access, "_project_dir", self.project),
+            mock.patch.object(access, "load_config", Config),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.base = base
+
+    def test_the_tools_cannot_use_it(self):
+        for path in (self.project / ".env", self.project / "sub" / "prod.env",
+                     self.project / ".env.local", self.base / ".env"):
+            with self.subTest(path.name):
+                path.write_text("API_KEY=x")
+                for name in (str(path), f"{path}::$DATA", f"{path}."):
+                    self.assertFalse(access.can_read(name), name)
+                self.assertIn("Access denied", str(files.read_file(str(path))))
+                self.assertIn("Access denied", str(files.copy_file(str(path), str(self.base / "copy.txt"))))
+
+    def test_examples_and_other_folders_stay_usable(self):
+        other = self.base / "other"
+        other.mkdir()
+        for path in (self.project / ".env.example", other / ".env", self.project / "environment.py"):
+            path.write_text("x")
+            self.assertTrue(access.can_read(path), path)
+
+
+class NewSettingsTest(unittest.TestCase):
+    def test_no_folder_is_allowed_before_the_user_chooses_one(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        with mock.patch.object(settings, "CONFIG_FILE_PATH", base / "config.json"):
+            config = settings.load_config()
+        self.assertEqual((config.user_allowed_paths, config.user_media_index_allowed_paths), ([], []))
 
 
 class ThisComputerTest(unittest.TestCase):

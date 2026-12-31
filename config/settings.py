@@ -9,7 +9,7 @@ from pathlib import Path, PurePath
 from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional, Tuple
 
-from config import saving
+from config import key_store, saving
 
 # --- Constants and Setup ---
 CONFIG_DIR = Path(__file__).parent
@@ -250,7 +250,8 @@ def fetch_provider_models(provider: str, api_key: str = "", base_url: str = "", 
             try:
                 resp = requests.get(
                     "https://generativelanguage.googleapis.com/v1beta/models",
-                    params={"key": api_key, "pageSize": 100},
+                    params={"pageSize": 100},
+                    headers={"x-goog-api-key": api_key},
                     timeout=8,
                 )
                 if resp.status_code != 200:
@@ -258,7 +259,7 @@ def fetch_provider_models(provider: str, api_key: str = "", base_url: str = "", 
                         err_detail = resp.json().get("error", {}).get("message", resp.text[:120])
                     except Exception:
                         err_detail = resp.text[:120]
-                    return [], f"HTTP {resp.status_code}: {err_detail}"
+                    return [], key_store.redact(f"HTTP {resp.status_code}: {err_detail}")
                 models_data = resp.json().get("models", [])
                 # Filter to generative (chat-capable) text models only
                 model_ids = [
@@ -314,7 +315,7 @@ def fetch_provider_models(provider: str, api_key: str = "", base_url: str = "", 
                     err_detail = resp.json().get("error", {}).get("message", resp.text[:120])
                 except Exception:
                     err_detail = resp.text[:120]
-                return [], f"HTTP {resp.status_code}: {err_detail}"
+                return [], key_store.redact(f"HTTP {resp.status_code}: {err_detail}")
 
             data = resp.json().get("data", [])
             model_ids = [
@@ -347,7 +348,7 @@ def fetch_provider_models(provider: str, api_key: str = "", base_url: str = "", 
                     err_msg = str(err_detail)
             except Exception:
                 err_msg = resp.text[:120]
-            return [], f"HTTP {resp.status_code}: {err_msg}"
+            return [], key_store.redact(f"HTTP {resp.status_code}: {err_msg}")
 
         resp_json = resp.json()
         raw_list = resp_json.get("data") or resp_json.get("models") or []
@@ -374,7 +375,7 @@ def fetch_provider_models(provider: str, api_key: str = "", base_url: str = "", 
     except requests.exceptions.Timeout:
         return [], f"Timeout error: request to {effective_url} timed out."
     except Exception as e:
-        return [], f"Error fetching models: {str(e)}"
+        return [], f"Error fetching models: {key_store.redact(str(e))}"
 
 
 # --- Configuration Management ---
@@ -459,11 +460,13 @@ class Config:
     llm_provider: str = "openai"
     llm_model: str = ""
     llm_base_url: str = ""
-    llm_api_key: str = ""
+    llm_api_key: str = field(default="", repr=False)
     llm_temperature: Optional[float] = None
     llm_context_length: int = DEFAULT_CONTEXT_LENGTH  # Only for Ollama.
     llm_context_limit: int = DEFAULT_CONTEXT_LIMIT  # For the other providers.
-    llm_keys: dict = field(default_factory=dict)
+    llm_keys: dict = field(default_factory=dict, repr=False)
+    # Saved keys that can't be read here, as they are in the file, so that saving keeps them.
+    locked_keys: dict = field(default_factory=dict, compare=False, repr=False)
     llm_models: dict = field(default_factory=dict)
     # Each provider's address where it isn't the official one. llm_base_url is that of the provider in use.
     llm_addresses: dict = field(default_factory=dict)
@@ -521,6 +524,12 @@ class Config:
         self.llm_keys[provider] = key
         if self.llm_provider == provider:
             self.llm_api_key = key
+
+    def remove_api_key(self, provider: str) -> None:
+        self.llm_keys.pop(provider, None)
+        self.locked_keys.pop(provider, None)
+        if self.llm_provider == provider:
+            self.llm_api_key = ""
 
     def get_model_for_provider(self, provider: str) -> str:
         """Returns the saved model for a given provider, if any."""
@@ -749,8 +758,8 @@ def resolve_api_key(config: "Config", provider: str) -> str:
 
 def _ensure_config_file() -> None:
     """
-    Ensures the config file exists. Creates a config
-    file with the project root as the default user path if one is not found.
+    Ensures the config file exists. A new one allows no folders yet: the app's own
+    folder holds its keys and chats, so the user picks folders themselves.
     """
     if not CONFIG_FILE_PATH.exists():
         default_config = {
@@ -762,9 +771,8 @@ def _ensure_config_file() -> None:
                 "exclusion_patterns": DEFAULT_EXCLUSIONS,
             },
             "user": {
-                # This now defaults the user's paths to the project directory
-                "allowed_paths": [str(PROJECT_ROOT)],
-                "media_index_allowed_paths": [str(PROJECT_ROOT)],
+                "allowed_paths": [],
+                "media_index_allowed_paths": [],
                 "exclusion_paths": [],
             },
         }
@@ -776,12 +784,61 @@ def _ensure_config_file() -> None:
 _settings_lock = threading.RLock()
 
 
+def _open_keys(data: dict) -> dict:
+    """Decrypt the keys in what was read. Returns those that can't be, by provider."""
+    llm = data.get("llm")
+    if not isinstance(llm, dict):
+        return {}
+    locked = {}
+    keys = llm.get("keys") if isinstance(llm.get("keys"), dict) else {}
+    for provider, value in list(keys.items()):
+        try:
+            keys[provider] = key_store.unseal(value)
+        except key_store.LockedKey:
+            locked[provider] = keys.pop(provider)
+    try:
+        llm["api_key"] = key_store.unseal(llm.get("api_key", ""))
+    except key_store.LockedKey:
+        locked.setdefault(llm.get("provider") or "openai", llm["api_key"])
+        llm["api_key"] = ""
+    return locked
+
+
+def _seal_keys(data: dict) -> bool:
+    """Encrypt the keys in what is to be written. Says whether that changed anything."""
+    llm = data.get("llm")
+    if not isinstance(llm, dict):
+        return False
+    keys = llm.get("keys") if isinstance(llm.get("keys"), dict) else {}
+    changed = False
+    for holder, name in [*((keys, provider) for provider in keys), (llm, "api_key")]:
+        sealed = key_store.seal(holder.get(name))
+        if sealed != holder.get(name):
+            holder[name], changed = sealed, True
+    return changed
+
+
+def _read_settings() -> dict:
+    """What is in the file. Keys that an older version wrote as they are get encrypted first."""
+    data = json.loads(saving.read(CONFIG_FILE_PATH))
+    if key_store.available() and isinstance(data, dict):
+        sealed = json.loads(json.dumps(data))
+        if _seal_keys(sealed):
+            try:
+                saving.write(CONFIG_FILE_PATH, json.dumps(sealed, indent=4))
+            except OSError as error:  # They stay readable, and the next time tries again.
+                print(f"[settings] The keys couldn't be encrypted in the file: {type(error).__name__}")
+    return data
+
+
 def load_config(verbose: bool = False) -> Config:
     """Loads the configuration from config.json into a Config object."""
     _ensure_config_file()
     with _settings_lock:
-        raw_data = json.loads(saving.read(CONFIG_FILE_PATH))
+        raw_data = _read_settings()
+    locked = _open_keys(raw_data)
     cfg = Config.from_dict(raw_data)
+    cfg.locked_keys = locked
 
     if verbose:
         print("\n--- Configuration Summary ---")
@@ -809,6 +866,12 @@ def save_config(config: Config) -> None:
         raise TypeError("save_config expects a Config object")
     config.keep_addresses()
     data_to_save = config.to_dict()
+    # A copy, so that neither encrypting nor adding to it changes the settings in memory.
+    keys = data_to_save["llm"]["keys"] = dict(config.llm_keys)
+    for provider, value in config.locked_keys.items():
+        if not keys.get(provider):
+            keys[provider] = value
+    _seal_keys(data_to_save)
     with _settings_lock:
         saving.write(CONFIG_FILE_PATH, json.dumps(data_to_save, indent=4, cls=PathEncoder))
 
@@ -843,12 +906,31 @@ def compile_exclusions(config: Config) -> Tuple[frozenset, tuple]:
     return frozenset(names), tuple(globs)
 
 
+def exclusion_roots(config: Config, scanned: List[str] = ()) -> tuple:
+    """
+    The folders that were chosen to be used or scanned, deepest first. What such a
+    folder is in doesn't matter for exclusions: the user chose it.
+    """
+    listed = [*config.user_allowed_paths, *config.user_media_index_allowed_paths]
+    own = {os.path.normcase(os.path.abspath(p)) for p in DEFAULT_ALLOWED_PATHS}
+    roots = {os.path.normcase(os.path.abspath(p)) for p in [*listed, *filter(os.path.isdir, scanned)]}
+    return tuple(sorted((r.rstrip(os.sep) + os.sep for r in roots - own), key=len, reverse=True))
+
+
 def should_exclude_compiled(
-    path: Path, plain_names: frozenset, globs: tuple
+    path: Path, plain_names: frozenset, globs: tuple, roots: tuple = ()
 ) -> bool:
-    """Exclusion check against a precompiled (names, globs) pair."""
-    if plain_names and plain_names.intersection(p.lower() for p in path.parts):
-        return True
+    """
+    Exclusion check against a precompiled (names, globs) pair. Plain names are only
+    looked for below the deepest of `roots` (see exclusion_roots) that holds the path.
+    """
+    if plain_names:
+        full = str(path)
+        name = os.path.normcase(full)
+        root = next((r for r in roots if name.startswith(r)), "")
+        parts = Path(full[len(root):]).parts if root else path.parts
+        if plain_names.intersection(p.lower() for p in parts):
+            return True
     if globs:
         name_lower = path.name.lower()
         for pattern in globs:

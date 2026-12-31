@@ -33,6 +33,7 @@ Your library is indexed right on your machine for fast, private search. The LLM 
   - Browse, search, and get info about files and folders by asking in chat
   - Create folders, read documents, change parts of text files, copy, move, rename, and delete files
   - Works only with the folders and files you explicitly allow, for safety
+  - Asks before it moves, renames, overwrites or deletes: you see what would happen, and nothing is done until you say yes
   - Two ways to use a file from anywhere else, both read-only: attach it, which lets the assistant read it in that chat, or write its full path in a message and choose whether to allow it once or for that chat
   - Reads common formats: PDFs, Word, Excel, PowerPoint, CSV, notebooks, archives, and code/text files
   - Cleans up identical copies in a folder when you ask
@@ -154,9 +155,13 @@ uv run launch.py
 # or: uv run streamlit run app.py
 ```
 
-The app starts its MCP servers itself, so there is nothing else to run.
+The app starts its MCP servers itself, so there is nothing else to run. `launch.py` also starts the app again if it stops or no longer answers.
 
 The **MediaMCP chat interface** will open in your browser at `http://localhost:8501`. 🎉
+
+#### Confirmations ✅
+
+Before a tool changes your files, the app shows what it would do and waits for **Do it** or **No**. The answer pauses and goes on once you choose; if you write something else or reload the page, the change isn't made. Creating a folder doesn't ask. Tools of servers you add ask unless they say that they only read.
 
 #### Use it from your phone or another computer 📱
 
@@ -177,7 +182,7 @@ No `.env` file is required! All settings and credentials are managed directly th
 5. **Names to skip (Optional)**: Add files and folders that scans should leave out under **⚙️ Settings → 🚫 Excluded Names**.
 6. **Visual AI (Optional)**: Choose a vision model under **🧠 AI → 👁️ Visual AI** for richer photo descriptions.
 
-All choices and keys are saved locally in `config/config.json`.
+All choices and keys are saved locally in `config/config.json`. On Windows the keys in it are encrypted for your account; on other systems they are saved as plain text. A new setup has no allowed folders until you add some.
 
 > **💡 Note**: Standard environment variables (e.g. `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `GROQ_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`) are still supported as optional fallbacks if you prefer them.
 
